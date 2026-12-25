@@ -82,13 +82,35 @@ static NSString *CodexHMACSHA1B64(NSString *key, NSData *msg) {
 }
 static NSData *CodexAES128CBC(NSData *in, BOOL enc) {
     if (!in) return nil;
-    NSMutableData *out = [NSMutableData dataWithLength:in.length + kCCBlockSizeAES128];
+    // v17：115 的加密是“对齐则不加填充，否则补 n 个字节的 n”（见 p115cipher._pad/_unpad），不是标准 PKCS7
+    NSData *src = in;
+    if (enc) {
+        NSUInteger pad = 16 - (in.length % 16);
+        if (pad < 16) {
+            NSMutableData *t = [in mutableCopy];
+            uint8_t pb[16];
+            memset(pb, (int)pad, (size_t)pad);
+            [t appendBytes:pb length:pad];
+            src = t;
+        }
+    }
+    if (!src.length || (src.length % 16) != 0) return nil;
+    NSMutableData *out = [NSMutableData dataWithLength:src.length + kCCBlockSizeAES128];
     size_t moved = 0;
-    CCCryptorStatus st = CCCrypt(enc ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+    CCCryptorStatus st = CCCrypt(enc ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, 0,
                                  kUpAesKey, sizeof(kUpAesKey), kUpAesIv,
-                                 in.bytes, in.length, out.mutableBytes, out.length, &moved);
+                                 src.bytes, src.length, out.mutableBytes, out.length, &moved);
     if (st != kCCSuccess) return nil;
     out.length = moved;
+    if (!enc && out.length) {
+        const uint8_t *p = (const uint8_t *)out.bytes;
+        uint8_t pad = p[out.length - 1];
+        if (pad > 0 && pad < 16 && pad <= out.length) {
+            BOOL ok = YES;
+            for (NSUInteger i = out.length - pad; i < out.length; i++) { if (p[i] != pad) { ok = NO; break; } }
+            if (ok) out.length = out.length - pad;
+        }
+    }
     return out;
 }
 static NSData *CodexLZ4BlockDecompress(NSData *src) {
@@ -125,9 +147,26 @@ static NSData *CodexLZ4BlockDecompress(NSData *src) {
     return dest;
 }
 static NSData *CodexDecryptUploadResp(NSData *raw) {
+    if (!raw.length) return nil;
     NSData *dec = CodexAES128CBC(raw, NO);
     if (!dec.length) return nil;
-    return CodexLZ4BlockDecompress(dec);
+    const uint8_t *p = (const uint8_t *)dec.bytes;
+    if (p[0] == '{' || p[0] == '[') return dec; // 少数情况直接是明文 JSON
+    // v17：115 响应是分块 LZ4：[2 字节小端块长度][LZ4 块]… 每块解压上限 8192
+    NSMutableData *out = [NSMutableData data];
+    NSUInteger pos = 0, n = dec.length;
+    while (pos + 2 <= n) {
+        NSUInteger bl = (NSUInteger)p[pos] | ((NSUInteger)p[pos + 1] << 8);
+        if (bl == 0 || pos + 2 + bl > n) break;
+        NSData *blk = [dec subdataWithRange:NSMakeRange(pos + 2, bl)];
+        NSData *d = CodexLZ4BlockDecompress(blk);
+        if (!d.length) break;
+        [out appendData:d];
+        pos += 2 + bl;
+    }
+    if (out.length) return out;
+    NSData *whole = CodexLZ4BlockDecompress(dec);
+    return whole.length ? whole : nil;
 }
 static uint32_t CodexCRC32(NSData *d) {
     uint32_t c = 0xFFFFFFFF;
@@ -291,6 +330,36 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
     return out;
 }
 
+// v17：取不到内层 MovieItem.pickcode 时，直接用 115 文件列表接口按文件名在 cid 目录里查 pc（pickcode）
+static void CodexFindPickcodeInFolder(NSString *cid, NSString *fileName, void (^done)(NSString *pick)) {
+    if (!cid.length || !fileName.length) { if (done) done(@""); return; }
+    NSString *url = [NSString stringWithFormat:@"https://webapi.115.com/files?aid=1&cid=%@&o=file_name&asc=1&show_dir=0&limit=100&offset=0&format=json", CodexEnc(cid)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    req.timeoutInterval = 20;
+    [req setValue:kUploadUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
+    NSString *ck = CodexCookies115();
+    if (ck.length) [req setValue:ck forHTTPHeaderField:@"Cookie"];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1;
+        id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *root = [jo isKindOfClass:NSDictionary.class] ? jo : @{};
+        NSArray *arr = [root[@"data"] isKindOfClass:NSArray.class] ? root[@"data"] : @[];
+        NSString *pick = @"";
+        for (id it in arr) {
+            if (![it isKindOfClass:NSDictionary.class]) continue;
+            id fnObj = it[@"file_name"]; if (![fnObj isKindOfClass:NSString.class]) fnObj = it[@"n"];
+            if (![fnObj isKindOfClass:NSString.class]) continue;
+            if ([fnObj.lowercaseString isEqualToString:fileName.lowercaseString]) {
+                id pc = it[@"pc"] ?: it[@"pickcode"] ?: it[@"pick_code"];
+                if ([pc isKindOfClass:NSString.class] && [pc length]) { pick = pc; break; }
+            }
+        }
+        CodexSubSaveLog([NSString stringWithFormat:@"[pick lookup] HTTP %ld state=%@ count=%lu found=%@ resp=%@\n", (long)code, root[@"state"] ?: @"-", (unsigned long)arr.count, pick.length ? pick : @"-", CodexAbbrev(data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"", 260)]);
+        dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(pick); });
+    }] resume];
+}
+
 @interface Codex115Uploader : NSObject
 @property (nonatomic, copy) NSString *cid;
 @property (nonatomic, copy) NSString *fileName;
@@ -356,11 +425,18 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
         NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1;
         NSData *dec = CodexDecryptUploadResp(data);
         NSString *dtxt = dec ? [[NSString alloc] initWithData:dec encoding:NSUTF8StringEncoding] : @"";
-        CodexSubSaveLog([NSString stringWithFormat:@"[initupload] HTTP %ld dec=%@\n", (long)code, CodexAbbrev(dtxt, 400)]);
+        NSString *hd = @"-";
+        if (data.length >= 4) {
+            const uint8_t *rb = (const uint8_t *)data.bytes;
+            hd = [NSString stringWithFormat:@"%02x%02x%02x%02x", rb[0], rb[1], rb[2], rb[3]];
+        }
+        CodexSubSaveLog([NSString stringWithFormat:@"[initupload] HTTP %ld raw=%lu hd=%@ declen=%lu dec=%@\n", (long)code, (unsigned long)data.length, hd, (unsigned long)dec.length, CodexAbbrev(dtxt, 900)]);
         id jo = dec ? [NSJSONSerialization JSONObjectWithData:dec options:0 error:nil] : nil;
         NSDictionary *r = [jo isKindOfClass:NSDictionary.class] ? jo : nil;
         if (!r) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self.completion(NO, [NSString stringWithFormat:@"上传初始化失败(HTTP %ld)", (long)code]); });
+            NSString *rawtxt = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+            if (![rawtxt isKindOfClass:NSString.class]) rawtxt = @"";
+            dispatch_async(dispatch_get_main_queue(), ^{ self.completion(NO, [NSString stringWithFormat:@"上传初始化失败(HTTP %ld)%@", (long)code, rawtxt.length ? [@" " stringByAppendingString:CodexAbbrev(rawtxt, 80)] : @""]); });
             return;
         }
         NSInteger status = [r[@"status"] respondsToSelector:@selector(integerValue)] ? [r[@"status"] integerValue] : -1;
@@ -390,12 +466,14 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
         if (status == 1) {
             NSDictionary *cb = [r[@"callback"] isKindOfClass:NSDictionary.class] ? r[@"callback"] : nil;
             NSString *object = [r[@"object"] isKindOfClass:NSString.class] ? r[@"object"] : @"";
+            NSString *bucket = [r[@"bucket"] isKindOfClass:NSString.class] && [r[@"bucket"] length] ? r[@"bucket"] : @"fhnfile";
+            CodexSubSaveLog([NSString stringWithFormat:@"[initupload status1] bucket=%@ object=%@ cbkeys=%@\n", bucket, CodexAbbrev(object, 120), cb ? [[cb allKeys] componentsJoinedByString:@","] : @"-"]);
             if (!object.length || !cb) {
                 dispatch_async(dispatch_get_main_queue(), ^{ self.completion(NO, @"上传初始化缺少 object/callback"); });
                 return;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self fetchOSSTokenThenUploadObject:object callback:cb];
+                [self fetchOSSTokenThenUploadObject:object bucket:bucket callback:cb];
             });
             return;
         }
@@ -406,7 +484,7 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
     }] resume];
 }
 
-- (void)fetchOSSTokenThenUploadObject:(NSString *)object callback:(NSDictionary *)cb {
+- (void)fetchOSSTokenThenUploadObject:(NSString *)object bucket:(NSString *)bucket callback:(NSDictionary *)cb {
     NSMutableURLRequest *req = [self reqURL:@"https://uplb.115.com/3.0/gettoken.php" method:@"GET"];
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -428,10 +506,11 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
         [canon appendFormat:@"x-oss-callback:%@\n", cbB64];
         [canon appendFormat:@"x-oss-callback-var:%@\n", cbvB64];
         [canon appendFormat:@"x-oss-security-token:%@\n", sectok];
-        [canon appendFormat:@"/fhnfile/%@", object];
+        NSString *bk = bucket.length ? bucket : @"fhnfile";
+        [canon appendFormat:@"/%@/%@", bk, object];
         NSString *sig = CodexHMACSHA1B64(aksec, [canon dataUsingEncoding:NSUTF8StringEncoding]);
-        NSString *objPath = [object stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/?&="]] ?: object;
-        NSString *url = [@"http://fhnfile.oss-cn-shenzhen.aliyuncs.com/" stringByAppendingString:objPath];
+        // v17：object 原样拼到 URL（含 @ 等字符，不做百分号编码），与签名用的资源路径保持一致
+        NSString *url = [NSString stringWithFormat:@"http://%@.oss-cn-shenzhen.aliyuncs.com/%@", bk, object];
         NSMutableURLRequest *put = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
         put.HTTPMethod = @"PUT";
         put.timeoutInterval = 40;
@@ -1434,8 +1513,8 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     NSString *vbase = vfn.length ? CodexStripExt(vfn) : CodexStripExt(fn);
     if (!vbase.length) vbase = CodexStripExt(fn);
     NSString *cloudName = [vbase stringByAppendingPathExtension:ext] ?: fn;
-    CodexSubSaveLog([NSString stringWithFormat:@"[%s] v15 upload start cid=%@ local=%@ cloud=%@ videoPick=%@ size=%lu\n",
-                     __TIME__, cid, fn, cloudName, vpick.length ? vpick : @"-", (unsigned long)data.length]);
+    CodexSubSaveLog([NSString stringWithFormat:@"[%s] v17 upload start cid=%@ local=%@ cloud=%@ videoPick=%@ vfn=%@ size=%lu meta=%@\n",
+                     __TIME__, cid, fn, cloudName, vpick.length ? vpick : @"-", vfn.length ? vfn : @"-", (unsigned long)data.length, meta]);
     self.status.text = [NSString stringWithFormat:@"正在把 %@ 上传到网盘当前目录…", cloudName];
     Codex115Uploader *up = [Codex115Uploader new];
     up.cid = cid;
@@ -1445,13 +1524,26 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     up.fileid = CodexHexUpper(CodexSHA1Data(data));
     __weak CodexSubVC *ws = self;
     up.completion = ^(BOOL ok, NSString *msg) {
+        if (!ws) return;
         if (!ok) {
             ws.status.text = [NSString stringWithFormat:@"存回网盘失败：%@（本地已保存 %@）", msg ?: @"", fn];
             CodexToast(ws.view, @"本地已下载，上传网盘失败");
             return;
         }
         ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到当前目录，正在设为该视频默认字幕…", cloudName];
-        [ws bindSubtitleToVideo:vpick cloudName:cloudName];
+        if (vpick.length) {
+            [ws bindSubtitleToVideo:vpick cloudName:cloudName];
+            return;
+        }
+        if (vfn.length) {
+            // 用文件列表接口按文件名反查视频 pickcode
+            CodexFindPickcodeInFolder(cid, vfn, ^(NSString *pick) {
+                if (pick.length) [ws bindSubtitleToVideo:pick cloudName:cloudName];
+                else ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘当前目录（未取到视频 pickcode，退出重进视频后在字幕列表里选择即可）", cloudName];
+            });
+            return;
+        }
+        ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘当前目录（未取到视频 pickcode，退出重进视频后在字幕列表里选择即可）", cloudName];
     };
     [up start];
 }
