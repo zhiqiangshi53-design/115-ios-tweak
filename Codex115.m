@@ -490,6 +490,12 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     [s appendFormat:@"NSHTTPCookieStorage(115.com) cookies=%ld，长度=%ld\n", (long)[[NSHTTPCookieStorage sharedHTTPCookieStorage] cookies].count, (long)ck.length];
     [s appendFormat:@"NSHomeDirectory=%@\n", NSHomeDirectory()];
     [s appendFormat:@"[player]\n%@\n", CodexPlayerDiag()];
+    @try {
+        NSString *d1 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_class_shape.txt"] encoding:NSUTF8StringEncoding error:nil];
+        if (d1.length) [s appendFormat:@"[shape]\n%@\n", CodexAbbrev(d1, 1200)];
+        NSString *d2 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_vcs.txt"] encoding:NSUTF8StringEncoding error:nil];
+        if (d2.length) [s appendFormat:@"[vcs]\n%@\n", CodexAbbrev(d2, 700)];
+    } @catch (NSException *e) {}
     __block int pending = 2;
     void (^finish)(void) = ^{
         if (--pending == 0) dispatch_async(dispatch_get_main_queue(), ^{
