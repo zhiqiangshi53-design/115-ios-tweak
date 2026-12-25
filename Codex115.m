@@ -1,7 +1,9 @@
-// Codex115 - 115 iOS 增强：云下载（自动分批 >100）、迅雷在线字幕搜索/下载
+// Codex115 - 115 iOS 增强：云下载（自动分批 >100）、迅雷在线字幕搜索/下载、字幕存回网盘当前文件夹
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
+#include <string.h>
+#include <stdlib.h>
 
 static NSString *const kXunleiAPI = @"https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=";
 static NSString *const kSubUA = @"115Life-SubtitleMatcher/1.0";
@@ -26,6 +28,154 @@ static NSString *CodexAbbrev(NSString *s, NSUInteger n) {
     NSString *t = [s stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
     if (t.length <= n) return t;
     return [[t substringToIndex:n] stringByAppendingString:@"…"];
+}
+
+#pragma mark - runtime introspection (cid / diag)
+
+static NSString *CodexValueDesc(id v) {
+    if (!v) return @"nil";
+    if ([v isKindOfClass:NSString.class]) {
+        NSString *s = (NSString *)v;
+        return s.length > 90 ? [[s substringToIndex:90] stringByAppendingString:@"…"] : s;
+    }
+    if ([v isKindOfClass:NSNumber.class]) return [(NSNumber *)v stringValue];
+    return [NSString stringWithFormat:@"<%@>", NSStringFromClass([v class])];
+}
+
+static NSString *CodexIvarValue(id obj, Ivar iv) {
+    const char *tp = ivar_getTypeEncoding(iv);
+    if (!tp) return nil;
+    if (tp[0] == '@') {
+        return CodexValueDesc(object_getIvar(obj, iv));
+    }
+    char *base = (char *)(__bridge void *)obj;
+    ptrdiff_t off = ivar_getOffset(iv);
+    if (!strcmp(tp, @encode(long long))) return [NSString stringWithFormat:@"%lld", *(long long *)(base + off)];
+    if (!strcmp(tp, @encode(int))) return [NSString stringWithFormat:@"%d", *(int *)(base + off)];
+    if (!strcmp(tp, @encode(long))) return [NSString stringWithFormat:@"%ld", *(long *)(base + off)];
+    if (!strcmp(tp, @encode(double))) return [NSString stringWithFormat:@"%.1f", *(double *)(base + off)];
+    if (!strcmp(tp, @encode(float))) return [NSString stringWithFormat:@"%.1f", *(float *)(base + off)];
+    if (!strcmp(tp, @encode(BOOL))) return [NSString stringWithFormat:@"%d", (int)*(BOOL *)(base + off)];
+    if (!strcmp(tp, @encode(short))) return [NSString stringWithFormat:@"%d", (int)*(short *)(base + off)];
+    if (!strcmp(tp, @encode(char))) return [NSString stringWithFormat:@"%d", (int)*(char *)(base + off)];
+    return nil;
+}
+
+static void CodexDumpObj(id obj, NSString *tag, NSMutableString *out) {
+    if (!obj) { [out appendFormat:@"%@=nil\n", tag]; return; }
+    [out appendFormat:@"%@:%@\n", tag, NSStringFromClass([obj class])];
+    Class c = [obj class];
+    int depth = 0;
+    while (c && c != NSObject.class && depth < 4) {
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList(c, &n);
+        for (unsigned i = 0; i < n; i++) {
+            Ivar iv = ivs[i];
+            const char *nm = ivar_getName(iv);
+            if (!nm) continue;
+            NSString *name = [NSString stringWithUTF8String:nm];
+            @try {
+                NSString *val = CodexIvarValue(obj, iv);
+                if (val.length && ![val isEqualToString:@"nil"] && ![val isEqualToString:@"0"] && ![val isEqualToString:@"(null)"]) {
+                    [out appendFormat:@"  %@=%@\n", name, CodexAbbrev(val, 100)];
+                }
+            } @catch (NSException *e) {}
+        }
+        if (ivs) free(ivs);
+        c = class_getSuperclass(c);
+        depth++;
+    }
+}
+
+static NSString *CodexDigits(id v) {
+    NSString *s = nil;
+    if ([v isKindOfClass:NSString.class]) s = (NSString *)v;
+    else if ([v isKindOfClass:NSNumber.class]) s = [(NSNumber *)v stringValue];
+    if (s.length < 5) return nil;
+    NSCharacterSet *nonDigits = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
+    if ([s rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return nil;
+    if ([s longLongValue] <= 0) return nil;
+    return s;
+}
+
+static NSArray *CodexPlayerObjects(void) {
+    NSMutableArray *arr = [NSMutableArray array];
+    UIViewController *vc = gPlayerVC;
+    if (!vc) return arr;
+    [arr addObject:vc];
+    id ps = nil;
+    @try { ps = [vc valueForKey:@"playerService"]; } @catch (NSException *e) {}
+    if (ps) {
+        [arr addObject:ps];
+        @try { id mi = [ps valueForKey:@"movieItem"]; if (mi) [arr addObject:mi]; } @catch (NSException *e) {}
+    }
+    @try { id fl = [vc valueForKey:@"fileListBusiness"]; if (fl) [arr addObject:fl]; } @catch (NSException *e) {}
+    return arr;
+}
+
+static NSArray<NSString *> *CodexCidKeys(void) {
+    return @[@"cid", @"currentCID", @"currentCid", @"catalogID", @"catalogId", @"dirID", @"dirId", @"dir_id",
+             @"parentID", @"parentId", @"parent_id", @"pid", @"wp_path_id", @"folderID", @"folderId"];
+}
+
+static NSString *CodexFindCidIn(id obj, NSMutableString *why) {
+    if (!obj) return nil;
+    for (NSString *k in CodexCidKeys()) {
+        @try {
+            id v = [obj valueForKey:k];
+            NSString *d = CodexDigits(v);
+            if (d) { [why appendFormat:@" %@.%@=%@", NSStringFromClass([obj class]), k, d]; return d; }
+        } @catch (NSException *e) {}
+    }
+    Class c = [obj class];
+    int depth = 0;
+    while (c && c != NSObject.class && depth < 4) {
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList(c, &n);
+        for (unsigned i = 0; i < n; i++) {
+            Ivar iv = ivs[i];
+            const char *nm = ivar_getName(iv);
+            if (!nm) continue;
+            NSString *name = [NSString stringWithUTF8String:nm].lowercaseString;
+            BOOL looksId = ([name containsString:@"cid"] || [name containsString:@"catalog"] || [name containsString:@"dirid"] || [name containsString:@"dir_id"]
+                            || [name containsString:@"parentid"] || [name containsString:@"parent_id"] || [name hasSuffix:@"pid"]);
+            if (!looksId) continue;
+            @try {
+                id v = object_getIvar(obj, iv);
+                NSString *d = CodexDigits(v);
+                if (d) { [why appendFormat:@" %@.ivar.%@=%@", NSStringFromClass([obj class]), name, d]; return d; }
+            } @catch (NSException *e) {}
+        }
+        if (ivs) free(ivs);
+        c = class_getSuperclass(c);
+        depth++;
+    }
+    return nil;
+}
+
+static NSString *gDetectedCid = nil;
+
+static NSString *CodexCurrentCid(NSMutableString *why) {
+    NSString *manual = [[NSUserDefaults standardUserDefaults] stringForKey:@"codex_manual_cid"];
+    if (manual.length) { if (why) [why appendString:@" manual"]; return manual; }
+    if (gDetectedCid.length) return gDetectedCid;
+    for (id o in CodexPlayerObjects()) {
+        NSString *d = CodexFindCidIn(o, why);
+        if (d) { gDetectedCid = d; return d; }
+    }
+    return nil;
+}
+
+static NSString *CodexPlayerDiag(void) {
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"gPlayerVC=%@\n", gPlayerVC ? NSStringFromClass([gPlayerVC class]) : @"nil"];
+    for (id o in CodexPlayerObjects()) {
+        CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], s);
+    }
+    NSMutableString *why = [NSMutableString string];
+    NSString *cid = CodexCurrentCid(why);
+    [s appendFormat:@"CID=%@ why=%@\n", cid ?: @"(未识别)", why];
+    return s;
 }
 
 static NSString *CodexCookies115(void) {
@@ -303,6 +453,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     NSString *ck = CodexCookies115();
     [s appendFormat:@"NSHTTPCookieStorage(115.com) cookies=%ld，长度=%ld\n", (long)[[NSHTTPCookieStorage sharedHTTPCookieStorage] cookies].count, (long)ck.length];
     [s appendFormat:@"NSHomeDirectory=%@\n", NSHomeDirectory()];
+    [s appendFormat:@"[player]\n%@\n", CodexPlayerDiag()];
     __block int pending = 2;
     void (^finish)(void) = ^{
         if (--pending == 0) dispatch_async(dispatch_get_main_queue(), ^{
@@ -341,6 +492,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     [super viewDidLoad];
     self.title = @"在线字幕搜索（迅雷）";
     self.view.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"网盘目录" style:UIBarButtonItemStylePlain target:self action:@selector(onSetCid)];
     self.kwField = [[UITextField alloc] init];
     self.kwField.borderStyle = UITextBorderStyleRoundedRect;
     self.kwField.placeholder = @"输入片名或完整文件名";
@@ -377,15 +529,41 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     self.items = @[];
 }
 
+- (void)refreshCidStatus {
+    NSMutableString *why = [NSMutableString string];
+    NSString *cid = CodexCurrentCid(why);
+    self.status.text = cid ? [NSString stringWithFormat:@"当前网盘目录 cid=%@；字幕会存回该目录", cid]
+                           : @"未识别当前网盘目录（可点右上角「网盘目录」手动填，或看「诊断」）";
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     if (!self.kwField.text.length) {
         NSString *kw = [CodexSubVC currentPlayingKeyword];
-        if (kw.length) {
-            self.kwField.text = kw;
-            self.status.text = [NSString stringWithFormat:@"已自动填入当前播放文件名：%@（可修改后搜索）", kw];
-        }
+        if (kw.length) self.kwField.text = kw;
     }
+    [self refreshCidStatus];
+}
+
+- (void)onSetCid {
+    NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:@"codex_manual_cid"] ?: @"";
+    NSMutableString *why = [NSMutableString string];
+    NSString *autoCid = CodexCurrentCid(why);
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"网盘目录 cid" message:[NSString stringWithFormat:@"自动识别：%@\n留空=自动；填了则固定存到该 cid 的目录。", autoCid ?: @"未识别"] preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = cur;
+        tf.placeholder = autoCid ?: @"输入文件夹 cid";
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *t = ac.textFields.firstObject.text ?: @"";
+        t = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        [[NSUserDefaults standardUserDefaults] setObject:t forKey:@"codex_manual_cid"];
+        gDetectedCid = nil;
+        [self refreshCidStatus];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 + (NSString *)currentPlayingKeyword {
@@ -519,8 +697,41 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
             BOOL ok = [data writeToFile:path options:NSDataWritingAtomic error:&we];
             if (!ok) { ws.status.text = [NSString stringWithFormat:@"保存失败：%@", we.localizedDescription]; return; }
             UIPasteboard.generalPasteboard.string = path;
-            ws.status.text = [NSString stringWithFormat:@"已下载 %lu 字节，保存到：%@（路径已复制）", (unsigned long)data.length, path];
-            CodexToast(ws.view, @"字幕已下载保存");
+            ws.status.text = [NSString stringWithFormat:@"已下载 %lu 字节 → 本机 Documents/CodexSubtitles/%@，正在存回网盘当前目录…", (unsigned long)data.length, fn];
+            [ws saveSubtitleToCloud:urlStr fileName:fn];
+        });
+    }] resume];
+}
+
+- (void)saveSubtitleToCloud:(NSString *)subURL fileName:(NSString *)fn {
+    NSString *cid = CodexCurrentCid(nil);
+    if (!cid.length) {
+        self.status.text = @"字幕已存本机；但未识别网盘目录 cid，未存回网盘（点右上角「网盘目录」可手动填）";
+        return;
+    }
+    // 用 115 云下载(add_task_urls) 带 wp_path_id 直接落盘到当前目录
+    NSString *body = [NSString stringWithFormat:@"wp_path_id=%@&url[0]=%@", CodexEnc(cid), CodexEnc(subURL)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kAddUrls]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 30;
+    [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"XMLHttpRequest" forHTTPHeaderField:@"X-Requested-With"];
+    req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *ck = CodexCookies115();
+    if (ck.length) [req setValue:ck forHTTPHeaderField:@"Cookie"];
+    __weak CodexSubVC *ws = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSString *resp = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        NSInteger code = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : -1;
+        NSArray<NSNumber *> *r = CodexParseAddResponse(resp);
+        BOOL ok = (r[0].integerValue > 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *tail = CodexAbbrev(resp, 160);
+            if (error) tail = error.localizedDescription ?: tail;
+            ws.status.text = [NSString stringWithFormat:@"%@（cid=%@，HTTP %ld）%@",
+                              ok ? @"字幕已提交存回网盘当前目录" : @"存回网盘失败", cid, (long)code, tail];
+            CodexToast(ws.view, ok ? @"字幕已下载并存回网盘" : @"本地已下载，存回网盘失败");
         });
     }] resume];
 }
@@ -588,6 +799,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     [self codex_viewDidAppear:animated]; // calls original
     NSString *cn = NSStringFromClass([self class]);
     if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]) {
+        if (gPlayerVC != self) gDetectedCid = nil;
         gPlayerVC = self;
     }
     CodexEnsureOverlay();
