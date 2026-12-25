@@ -1,0 +1,8 @@
+﻿git.exe : remote: Permission to zhiqiangshi53-design/SHU.git denied to zhiqiangshi53-design.
+所在位置 行:1 字符: 249
++ ... n/SHU.git"; & git push -u origin HEAD:main *> "$g\push.log" 2>&1; Get ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (remote: Permiss...ngshi53-design.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+fatal: unable to access 'https://github.com/zhiqiangshi53-design/SHU.git/': The requested URL returned error: 403

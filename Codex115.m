@@ -11,6 +11,7 @@ static NSString *const kSpace = @"https://115.com/?ct=offline&ac=space";
 
 static __weak UIViewController *gPlayerVC = nil;
 static __weak UIWindow *gFabWindow = nil;
+static void CodexDiag(NSString *line);
 
 #pragma mark - helpers
 
@@ -637,22 +638,42 @@ static __weak UIWindow *gOverlayWindow = nil;
 }
 @end
 
+static void CodexDiag(NSString *line) {
+    static NSString *last = nil;
+    if ([last isEqualToString:line]) return; // 状态不变不重复写
+    last = [line copy];
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    NSString *path = [dir stringByAppendingPathComponent:@"codex115_diag.txt"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path]) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } else {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        [fh seekToEndOfFile];
+        [fh writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    }
+}
+
 static void CodexEnsureOverlay(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ CodexEnsureOverlay(); });
         return;
     }
     UIApplication *app = UIApplication.sharedApplication;
-    if (!app) return;
+    if (!app) { CodexDiag(@"app=nil"); return; }
     // 找一个可见的普通窗口（用来取 windowScene）
     UIWindow *host = nil;
+    NSMutableString *wsdesc = [NSMutableString string];
     for (UIWindow *w in app.windows) {
+        [wsdesc appendFormat:@"[lvl=%.0f hid=%d alpha=%.2f %@]", w.windowLevel, (int)w.hidden, w.alpha, NSStringFromClass(w.class)];
         if (w == gOverlayWindow) continue;
         if (w.hidden || w.alpha < 0.01) continue;
         if (w.windowLevel >= UIWindowLevelAlert) continue;
-        if (w.bounds.size.width > 0 && w.bounds.size.height > 0) { host = w; break; }
+        if (w.bounds.size.width > 0 && w.bounds.size.height > 0) { if (!host) host = w; }
     }
-    if (!host) return;
+    if (!host) { CodexDiag([NSString stringWithFormat:@"nohost win=%@", wsdesc]); return; }
 
     UIWindow *ov = gOverlayWindow;
     if (!ov) {
@@ -693,11 +714,13 @@ static void CodexEnsureOverlay(void) {
     if (f.origin.x <= 0 || f.origin.x > sw) f.origin.x = sw - 58 - 6;
     if (f.origin.y <= 0 || f.origin.y > sh - 60) f.origin.y = 140;
     fab.frame = f;
+    CodexDiag([NSString stringWithFormat:@"ok ovHidden=%d lvl=%.0f scene=%d fab=%@ win=%@", (int)ov.hidden, ov.windowLevel, (int)(ov.windowScene != nil), NSStringFromCGRect(fab.frame), wsdesc]);
 }
 
 __attribute__((constructor)) static void Codex115Init(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        CodexDiag([NSString stringWithFormat:@"ctor uid=%@ home=%@", NSHomeDirectory(), NSBundle.mainBundle.bundleIdentifier]);
         // 1 秒一次的自检：确保悬浮球浮在最上层（独立 overlay 窗口，带 windowScene）
         NSTimer *t = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
             CodexEnsureOverlay();
