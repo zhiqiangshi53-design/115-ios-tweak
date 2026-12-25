@@ -1,0 +1,715 @@
+// Codex115 - 115 iOS 增强：云下载（自动分批 >100）、迅雷在线字幕搜索/下载
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <dispatch/dispatch.h>
+
+static NSString *const kXunleiAPI = @"https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=";
+static NSString *const kSubUA = @"115Life-SubtitleMatcher/1.0";
+static NSString *const kAddUrls = @"https://115.com/web/lixian/?ct=lixian&ac=add_task_urls";
+static NSString *const kTaskLists = @"https://115.com/web/lixian/?ct=lixian&ac=task_lists";
+static NSString *const kSpace = @"https://115.com/?ct=offline&ac=space";
+
+static __weak UIViewController *gPlayerVC = nil;
+static __weak UIWindow *gFabWindow = nil;
+
+#pragma mark - helpers
+
+static NSString *CodexEnc(NSString *s) {
+    NSCharacterSet *cs = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    return [s stringByAddingPercentEncodingWithAllowedCharacters:cs] ?: @"";
+}
+
+static NSString *CodexAbbrev(NSString *s, NSUInteger n) {
+    if (!s) return @"(null)";
+    NSString *t = [s stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    if (t.length <= n) return t;
+    return [[t substringToIndex:n] stringByAppendingString:@"…"];
+}
+
+static NSString *CodexCookies115(void) {
+    NSMutableArray *pairs = [NSMutableArray array];
+    NSHTTPCookieStorage *st = [NSHTTPCookieStorage sharedHTTPCookieStorage];
+    for (NSHTTPCookie *c in st.cookies) {
+        NSString *d = c.domain.lowercaseString;
+        if ([d containsString:@"115.com"] || [d containsString:@"115cdn"] || [d containsString:@"anysdk"]) {
+            [pairs addObject:[NSString stringWithFormat:@"%@=%@", c.name, c.value]];
+        }
+    }
+    return [pairs componentsJoinedByString:@"; "];
+}
+
+static NSString *CodexStripExt(NSString *name) {
+    if (!name.length) return @"";
+    NSString *base = [name lastPathComponent];
+    NSRange r = [base rangeOfString:@"." options:NSBackwardsSearch];
+    if (r.location != NSNotFound && r.location > 0) base = [base substringToIndex:r.location];
+    return base;
+}
+
+static NSString *CodexSafeFileName(NSString *s) {
+    NSMutableString *m = [NSMutableString string];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '/' || c == '\\' || c == ':' || c < 32) [m appendString:@"_"];
+        else [m appendFormat:@"%C", c];
+    }
+    if (!m.length) [m appendString:@"subtitle"];
+    if (m.length > 80) m = [[m substringToIndex:80] mutableCopy];
+    return m;
+}
+
+static void CodexToast(UIView *host, NSString *msg) {
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(16, host.bounds.size.height - 120, host.bounds.size.width - 32, 44)];
+    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.82];
+    l.textColor = UIColor.whiteColor;
+    l.font = [UIFont systemFontOfSize:14];
+    l.textAlignment = NSTextAlignmentCenter;
+    l.numberOfLines = 2;
+    l.layer.cornerRadius = 8;
+    l.clipsToBounds = YES;
+    l.text = msg;
+    [host addSubview:l];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [l removeFromSuperview];
+    });
+}
+
+static NSArray<NSString *> *CodexExtractLinks(NSString *text) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (!text.length) return out;
+    NSString *pattern = @"(magnet:\\?xt=[^\\s\"'<>\\u3000]+)|(ed2k://[^\\s\"'<>\\u3000]+)|(thunder://[^\\s\"'<>\\u3000]+)|(ftp://[^\\s\"'<>\\u3000]+)|(https?://[^\\s\"'<>\\u3000]+)|(115://[^\\s\"'<>\\u3000]+)";
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pattern options:NSRegularExpressionCaseInsensitive error:nil];
+    [re enumerateMatchesInString:text options:0 range:NSMakeRange(0, text.length) usingBlock:^(NSTextCheckingResult *m, NSMatchingFlags flags, BOOL *stop) {
+        if (!m) return;
+        NSString *s = [text substringWithRange:m.range];
+        NSString *trim = @",.;:)]}）】，。；、";
+        while (s.length && [trim rangeOfString:[s substringFromIndex:s.length - 1]].location != NSNotFound) {
+            s = [s substringToIndex:s.length - 1];
+        }
+        if (s.length > 6) [out addObject:s];
+    }];
+    return out;
+}
+
+static void CodexSwz(Class cls, SEL orig, SEL alt) {
+    Method m1 = class_getInstanceMethod(cls, orig);
+    Method m2 = class_getInstanceMethod(cls, alt);
+    if (m1 && m2) method_exchangeImplementations(m1, m2);
+}
+
+#pragma mark - Cloud download VC
+
+@interface CodexCloudVC : UIViewController
+@property (nonatomic, strong) UITextView *input;
+@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, assign) BOOL busy;
+@end
+
+@implementation CodexCloudVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"云下载（自动分批）";
+    self.view.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"诊断" style:UIBarButtonItemStylePlain target:self action:@selector(onDiag)];
+
+    UIButton *paste = [UIButton buttonWithType:UIButtonTypeSystem];
+    [paste setTitle:@"粘贴剪贴板" forState:UIControlStateNormal];
+    paste.backgroundColor = [UIColor colorWithWhite:0.86 alpha:1];
+    paste.layer.cornerRadius = 6;
+    [paste setTitleColor:UIColor.blackColor forState:UIControlStateNormal];
+    paste.tag = 101;
+    [paste addTarget:self action:@selector(onPaste) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:paste];
+
+    self.input = [[UITextView alloc] init];
+    self.input.font = [UIFont systemFontOfSize:14];
+    self.input.layer.borderColor = [UIColor colorWithWhite:0.8 alpha:1].CGColor;
+    self.input.layer.borderWidth = 1;
+    self.input.layer.cornerRadius = 6;
+    self.input.text = @"";
+    [self.view addSubview:self.input];
+
+    UIButton *submit = [UIButton buttonWithType:UIButtonTypeSystem];
+    [submit setTitle:@"开始云下载" forState:UIControlStateNormal];
+    submit.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1];
+    [submit setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    submit.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    submit.layer.cornerRadius = 8;
+    submit.tag = 102;
+    [submit addTarget:self action:@selector(onSubmit) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:submit];
+
+    self.status = [[UILabel alloc] init];
+    self.status.font = [UIFont systemFontOfSize:14];
+    self.status.numberOfLines = 0;
+    self.status.text = @"粘贴 magnet / ed2k / http(s) / ftp / thunder 链接（支持一次粘贴很多条，>100 条自动分批提交）。";
+    [self.view addSubview:self.status];
+
+    self.logView = [[UITextView alloc] init];
+    self.logView.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
+    self.logView.editable = NO;
+    self.logView.layer.borderColor = [UIColor colorWithWhite:0.8 alpha:1].CGColor;
+    self.logView.layer.borderWidth = 1;
+    self.logView.layer.cornerRadius = 6;
+    self.logView.backgroundColor = [UIColor colorWithWhite:0.985 alpha:1];
+    [self.view addSubview:self.logView];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    CGFloat top = self.view.safeAreaInsets.top + 8, bottom = self.view.safeAreaInsets.bottom;
+    CGFloat y = top;
+    UIButton *paste = [self.view viewWithTag:101];
+    paste.frame = CGRectMake(12, y, (w - 36) / 2, 36);
+    UIButton *submit = [self.view viewWithTag:102];
+    submit.frame = CGRectMake(12 + (w - 36) / 2 + 12, y, (w - 36) / 2, 36);
+    y += 44;
+    CGFloat inputH = (h - top - bottom - 44 - 44 - 70 - 24) * 0.42;
+    self.input.frame = CGRectMake(12, y, w - 24, inputH);
+    y += inputH + 8;
+    self.status.frame = CGRectMake(12, y, w - 24, 60);
+    y += 64;
+    self.logView.frame = CGRectMake(12, y, w - 24, MAX(60, h - bottom - y - 8));
+}
+
+- (void)onPaste {
+    NSString *s = UIPasteboard.generalPasteboard.string;
+    if (s.length) {
+        self.input.text = s;
+        NSArray *links = CodexExtractLinks(s);
+        self.status.text = [NSString stringWithFormat:@"已粘贴，识别到 %lu 条链接。", (unsigned long)links.count];
+    } else {
+        CodexToast(self.view, @"剪贴板是空的");
+    }
+}
+
+- (void)appendLog:(NSString *)s {
+    self.logView.text = [self.logView.text stringByAppendingString:[s stringByAppendingString:@"\n"]];
+    NSRange r = NSMakeRange(self.logView.text.length, 0);
+    [self.logView scrollRangeToVisible:r];
+}
+
+// returns @[ok, fail]
+static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
+    if (!resp.length) return @[@0, @0];
+    NSString *t = [resp stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (![t hasPrefix:@"{"]) {
+        NSRange r = [t rangeOfString:@"{"];
+        if (r.location != NSNotFound) t = [t substringFromIndex:r.location];
+    }
+    NSData *d = [t dataUsingEncoding:NSUTF8StringEncoding];
+    id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![obj isKindOfClass:NSDictionary.class]) return @[@0, @1];
+    NSDictionary *jo = obj;
+    NSInteger errNo = [jo[@"errno"] respondsToSelector:@selector(integerValue)] ? [jo[@"errno"] integerValue] : ([jo[@"errcode"] respondsToSelector:@selector(integerValue)] ? [jo[@"errcode"] integerValue] : 0);
+    BOOL state = [jo[@"state"] respondsToSelector:@selector(boolValue)] ? [jo[@"state"] boolValue] : NO;
+    id arr = jo[@"result"];
+    if ([arr isKindOfClass:NSArray.class] && [arr count] > 0) {
+        NSInteger ok = 0, fail = 0;
+        for (id it in (NSArray *)arr) {
+            if ([it isKindOfClass:NSDictionary.class]) {
+                NSDictionary *o = it;
+                NSInteger e2 = o[@"errno"] ? [o[@"errno"] integerValue] : (o[@"errcode"] ? [o[@"errcode"] integerValue] : 0);
+                BOOL st = o[@"state"] ? [o[@"state"] boolValue] : NO;
+                if (st || e2 == 10008) ok++; else fail++;
+            } else {
+                if (state) ok++; else fail++;
+            }
+        }
+        if (ok == 0 && fail == 0) { if (state) ok = arr ? [arr count] : 1; else fail = arr ? [arr count] : 1; }
+        return @[@(ok), @(fail)];
+    }
+    if (errNo == 10008 || state) return @[@1, @0];
+    return @[@0, @1];
+}
+
+- (void)onSubmit {
+    if (self.busy) { CodexToast(self.view, @"上一次提交还在进行中…"); return; }
+    NSArray *links = CodexExtractLinks(self.input.text ?: @"");
+    if (!links.count) {
+        self.status.text = @"没有识别到链接（支持 magnet / ed2k / http(s) / ftp / thunder）";
+        return;
+    }
+    NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSet];
+    for (NSString *s in links) [set addObject:s];
+    NSArray *uniq = set.array;
+    const NSInteger BATCH = 100; // 服务端单次上限
+    NSInteger total = uniq.count;
+    NSInteger batches = (total + BATCH - 1) / BATCH;
+    self.busy = YES;
+    self.logView.text = @"";
+    [self appendLog:[NSString stringWithFormat:@"共识别 %ld 条链接，分 %ld 批提交（每批最多 %ld 条）", (long)total, (long)batches, (long)BATCH]];
+    self.status.text = [NSString stringWithFormat:@"开始提交 %ld 条…", (long)total];
+
+    __block NSInteger pos = 0, bi = 0, okAll = 0, failAll = 0;
+
+    // recursive block
+    __block void (^nextBatch)(void);
+    nextBatch = ^{
+        if (pos >= total) {
+            self.busy = NO;
+            NSString *sum = [NSString stringWithFormat:@"分批提交完成：成功 %ld 条，失败/未新建 %ld 条（共 %ld 条，分 %ld 批）", (long)okAll, (long)failAll, (long)total, (long)bi];
+            [self appendLog:sum];
+            self.status.text = sum;
+            return;
+        }
+        bi++;
+        NSInteger remaining = total - pos;
+        NSInteger take = MIN(BATCH, remaining);
+        if (remaining > BATCH && remaining - BATCH == 1) take = BATCH - 1; // 避免最后只剩 1 条
+        NSMutableString *body = [NSMutableString string];
+        for (NSInteger i = 0; i < take; i++) {
+            [body appendFormat:@"url[%ld]=%@&", (long)i, CodexEnc(uniq[pos + i])];
+        }
+        pos += take;
+        NSInteger curBi = bi;
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kAddUrls]];
+        req.HTTPMethod = @"POST";
+        req.timeoutInterval = 30;
+        [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
+        [req setValue:@"XMLHttpRequest" forHTTPHeaderField:@"X-Requested-With"];
+        req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *ck = CodexCookies115();
+        if (ck.length) [req setValue:ck forHTTPHeaderField:@"Cookie"];
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSString *resp = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+            NSInteger code = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : -1;
+            NSArray<NSNumber *> *r = CodexParseAddResponse(resp);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                okAll += r[0].integerValue;
+                failAll += r[1].integerValue;
+                NSString *line = [NSString stringWithFormat:@"第 %ld/%ld 批（%ld 条）HTTP %ld：成功 %@，失败 %@  %@", (long)curBi, (long)batches, (long)take, (long)code, r[0], r[1], CodexAbbrev(resp, 200)];
+                if (error) line = [line stringByAppendingFormat:@" [ERR %@]", error.localizedDescription];
+                [self appendLog:line];
+                self.status.text = [NSString stringWithFormat:@"进行中：第 %ld/%ld 批完成，累计成功 %ld 条…", (long)curBi, (long)batches, (long)okAll];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    nextBatch();
+                });
+            });
+        }];
+        [task resume];
+    };
+    nextBatch();
+}
+
+- (void)onDiag {
+    NSMutableString *s = [NSMutableString string];
+    NSString *ck = CodexCookies115();
+    [s appendFormat:@"NSHTTPCookieStorage(115.com) cookies=%ld，长度=%ld\n", (long)[[NSHTTPCookieStorage sharedHTTPCookieStorage] cookies].count, (long)ck.length];
+    [s appendFormat:@"NSHomeDirectory=%@\n", NSHomeDirectory()];
+    __block int pending = 2;
+    void (^finish)(void) = ^{
+        if (--pending == 0) dispatch_async(dispatch_get_main_queue(), ^{
+            self.logView.text = s;
+            self.status.text = @"诊断完成";
+        });
+    };
+    NSURLRequest *r1 = [NSURLRequest requestWithURL:[NSURL URLWithString:kSpace]];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r1 completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSString *t = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"";
+        [s appendFormat:@"[space] HTTP %ld %@\n", (long)([resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1), CodexAbbrev(t ?: (e ? e.localizedDescription : @""), 260)];
+        finish();
+    }] resume];
+    NSURLRequest *r2 = [NSURLRequest requestWithURL:[NSURL URLWithString:kTaskLists]];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r2 completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSString *t = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"";
+        [s appendFormat:@"[task_lists] HTTP %ld %@\n", (long)([resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1), CodexAbbrev(t ?: (e ? e.localizedDescription : @""), 400)];
+        finish();
+    }] resume];
+}
+@end
+
+#pragma mark - Subtitle search VC
+
+@interface CodexSubVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+@property (nonatomic, strong) UITextField *kwField;
+@property (nonatomic, strong) UITableView *table;
+@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) NSArray *items;
+@property (nonatomic, assign) BOOL searching;
+@end
+
+@implementation CodexSubVC
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"在线字幕搜索（迅雷）";
+    self.view.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
+    self.kwField = [[UITextField alloc] init];
+    self.kwField.borderStyle = UITextBorderStyleRoundedRect;
+    self.kwField.placeholder = @"输入片名或完整文件名";
+    self.kwField.font = [UIFont systemFontOfSize:15];
+    self.kwField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.kwField.returnKeyType = UIReturnKeySearch;
+    self.kwField.delegate = self;
+    [self.view addSubview:self.kwField];
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [btn setTitle:@"搜索字幕" forState:UIControlStateNormal];
+    btn.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1];
+    [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    btn.layer.cornerRadius = 8;
+    btn.tag = 201;
+    [btn addTarget:self action:@selector(onSearch) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:btn];
+
+    self.status = [[UILabel alloc] init];
+    self.status.font = [UIFont systemFontOfSize:12];
+    self.status.numberOfLines = 2;
+    self.status.text = @"点「搜索字幕」查询迅雷字幕库；点结果即可下载保存到本机。";
+    [self.view addSubview:self.status];
+
+    self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.table.dataSource = self;
+    self.table.delegate = self;
+    self.table.rowHeight = 54;
+    self.table.layer.borderColor = [UIColor colorWithWhite:0.8 alpha:1].CGColor;
+    self.table.layer.borderWidth = 1;
+    self.table.layer.cornerRadius = 6;
+    [self.view addSubview:self.table];
+    self.items = @[];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.kwField.text.length) {
+        NSString *kw = [CodexSubVC currentPlayingKeyword];
+        if (kw.length) {
+            self.kwField.text = kw;
+            self.status.text = [NSString stringWithFormat:@"已自动填入当前播放文件名：%@（可修改后搜索）", kw];
+        }
+    }
+}
+
++ (NSString *)currentPlayingKeyword {
+    @try {
+        UIViewController *vc = gPlayerVC;
+        if (!vc) return @"";
+        id ps = nil;
+        @try { ps = [vc valueForKey:@"playerService"]; } @catch (NSException *e) {}
+        if (!ps) return @"";
+        @try {
+            id fn = [ps valueForKey:@"fileName"];
+            if ([fn isKindOfClass:NSString.class] && [fn length]) return CodexStripExt(fn);
+        } @catch (NSException *e) {}
+        @try {
+            id mi = [ps valueForKey:@"movieItem"];
+            for (NSString *k in @[@"fileName", @"name", @"file_name", @"title"]) {
+                @try {
+                    id v = [mi valueForKey:k];
+                    if ([v isKindOfClass:NSString.class] && [v length]) return CodexStripExt(v);
+                } @catch (NSException *e) {}
+            }
+        } @catch (NSException *e) {}
+    } @catch (NSException *e) {}
+    return @"";
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
+    CGFloat top = self.view.safeAreaInsets.top + 8, bottom = self.view.safeAreaInsets.bottom;
+    self.kwField.frame = CGRectMake(12, top, w - 24 - 100, 38);
+    UIButton *btn = [self.view viewWithTag:201];
+    btn.frame = CGRectMake(w - 12 - 92, top, 92, 38);
+    self.status.frame = CGRectMake(12, top + 44, w - 24, 34);
+    self.table.frame = CGRectMake(12, top + 82, w - 24, MAX(60, h - top - 82 - bottom - 8));
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    [self onSearch];
+    return YES;
+}
+
+- (void)onSearch {
+    if (self.searching) return;
+    [self.kwField resignFirstResponder];
+    NSString *kw = [self.kwField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!kw.length) { CodexToast(self.view, @"先输入关键词"); return; }
+    self.searching = YES;
+    self.status.text = [NSString stringWithFormat:@"正在搜索「%@」…", kw];
+    NSString *urlStr = [kXunleiAPI stringByAppendingString:CodexEnc(kw)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    req.timeoutInterval = 20;
+    [req setValue:kSubUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"application/json, */*" forHTTPHeaderField:@"Accept"];
+    __weak CodexSubVC *ws = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSArray *items = @[];
+        NSString *msg = nil;
+        if (error) msg = error.localizedDescription;
+        id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if ([jo isKindOfClass:NSDictionary.class]) {
+            NSInteger code = [jo[@"code"] respondsToSelector:@selector(integerValue)] ? [jo[@"code"] integerValue] : -1;
+            NSString *result = [jo[@"result"] isKindOfClass:NSString.class] ? jo[@"result"] : @"";
+            id arr = jo[@"data"];
+            if (code == 0 && [result.lowercaseString isEqualToString:@"ok"] && [arr isKindOfClass:NSArray.class]) {
+                items = (NSArray *)arr;
+            } else if (!msg) {
+                msg = [NSString stringWithFormat:@"接口返回异常 code=%ld result=%@ %@", (long)code, result, CodexAbbrev(jo ? [jo description] : @"", 160)];
+            }
+        } else if (!msg && data) {
+            msg = [NSString stringWithFormat:@"返回无法解析：%@", CodexAbbrev([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"", 160)];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ws.searching = NO;
+            ws.items = items;
+            [ws.table reloadData];
+            if (items.count) ws.status.text = [NSString stringWithFormat:@"找到 %lu 条字幕，点一条即可下载。", (unsigned long)items.count];
+            else ws.status.text = msg.length ? [NSString stringWithFormat:@"没有结果：%@", msg] : @"没有找到字幕（换个关键词试试）。";
+        });
+    }] resume];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.items.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cid = @"subcell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+    NSDictionary *o = self.items[indexPath.row];
+    NSString *name = [o[@"name"] isKindOfClass:NSString.class] ? o[@"name"] : @"";
+    NSString *extra = [o[@"extra_name"] isKindOfClass:NSString.class] ? o[@"extra_name"] : @"";
+    NSString *ext = [o[@"ext"] isKindOfClass:NSString.class] ? o[@"ext"] : @"";
+    double score = [o[@"score"] respondsToSelector:@selector(doubleValue)] ? [o[@"score"] doubleValue] : 0;
+    cell.textLabel.text = name;
+    cell.textLabel.font = [UIFont systemFontOfSize:14];
+    cell.textLabel.numberOfLines = 1;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ | %@ | score %.1f", extra, ext, score];
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:11];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *o = self.items[indexPath.row];
+    NSString *urlStr = [o[@"url"] isKindOfClass:NSString.class] ? o[@"url"] : @"";
+    if (!urlStr.length) { CodexToast(self.view, @"这条没有下载地址"); return; }
+    NSString *name = [o[@"name"] isKindOfClass:NSString.class] ? o[@"name"] : @"subtitle";
+    NSString *ext = [o[@"ext"] isKindOfClass:NSString.class] ? o[@"ext"] : @"srt";
+    if (ext.length == 0) ext = @"srt";
+    self.status.text = [NSString stringWithFormat:@"正在下载字幕：%@ …", name];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    req.timeoutInterval = 30;
+    [req setValue:kSubUA forHTTPHeaderField:@"User-Agent"];
+    __weak CodexSubVC *ws = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error || !data.length) {
+                ws.status.text = [NSString stringWithFormat:@"下载失败：%@", error ? error.localizedDescription : @"空数据"];
+                return;
+            }
+            if (data.length > 8 * 1024 * 1024) { ws.status.text = @"文件超过 8MB，已放弃"; return; }
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/CodexSubtitles"];
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *fn = [CodexSafeFileName(name) stringByAppendingPathExtension:ext];
+            NSString *path = [dir stringByAppendingPathComponent:fn];
+            NSError *we = nil;
+            BOOL ok = [data writeToFile:path options:NSDataWritingAtomic error:&we];
+            if (!ok) { ws.status.text = [NSString stringWithFormat:@"保存失败：%@", we.localizedDescription]; return; }
+            UIPasteboard.generalPasteboard.string = path;
+            ws.status.text = [NSString stringWithFormat:@"已下载 %lu 字节，保存到：%@（路径已复制）", (unsigned long)data.length, path];
+            CodexToast(ws.view, @"字幕已下载保存");
+        });
+    }] resume];
+}
+@end
+
+#pragma mark - About VC + Home VC
+
+@interface CodexAboutVC : UIViewController
+@end
+@implementation CodexAboutVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"关于";
+    self.view.backgroundColor = UIColor.whiteColor;
+    UITextView *tv = [[UITextView alloc] init];
+    tv.editable = NO;
+    tv.font = [UIFont systemFontOfSize:14];
+    tv.text = @"115 增强（Codex115）\n\n1. 云下载：可一次粘贴 100 条以上链接，自动按 100 条一批提交（115 网页接口单次上限），下一批自动接续。\n2. 在线字幕搜索：使用迅雷字幕库搜索，自动带出当前播放的文件名，点结果下载 srt 到本机 Documents/CodexSubtitles。\n\n接口：115.com/web/lixian add_task_urls；api-shoulei-ssl.xunlei.com/oracle/subtitle";
+    tv.frame = CGRectInset(self.view.bounds, 16, 16);
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:tv];
+}
+@end
+
+@interface CodexHomeVC : UITableViewController
+@end
+@implementation CodexHomeVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"115 增强";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"完成" style:UIBarButtonItemStyleDone target:self action:@selector(onClose)];
+}
+- (void)onClose { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 3; }
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    if (indexPath.row == 0) { cell.textLabel.text = @"云下载（自动分批 >100）"; cell.detailTextLabel.text = @"粘贴链接批量提交，每批 100 条自动接续"; }
+    else if (indexPath.row == 1) { cell.textLabel.text = @"在线字幕搜索（迅雷）"; cell.detailTextLabel.text = @"搜索字幕并下载到本机"; }
+    else { cell.textLabel.text = @"关于 / 说明"; }
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    UIViewController *vc = nil;
+    if (indexPath.row == 0) vc = [CodexCloudVC new];
+    else if (indexPath.row == 1) vc = [CodexSubVC new];
+    else vc = [CodexAboutVC new];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+@end
+
+#pragma mark - Entry / hooks
+
+@interface UIViewController (CodexHook)
+@end
+@implementation UIViewController (CodexHook)
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CodexSwz(self, @selector(viewDidAppear:), @selector(codex_viewDidAppear:));
+    });
+}
+- (void)codex_viewDidAppear:(BOOL)animated {
+    [self codex_viewDidAppear:animated]; // calls original
+    NSString *cn = NSStringFromClass([self class]);
+    if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]) {
+        gPlayerVC = self;
+    }
+}
+@end
+
+// ---------------- overlay window + floating button (v2) ----------------
+@interface CodexPassView : UIView
+@end
+@implementation CodexPassView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    return (v == self) ? nil : v; // 空白区域点击穿透到下层窗口
+}
+@end
+
+@interface CodexOverlayVC : UIViewController
+@end
+@implementation CodexOverlayVC
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view = [[CodexPassView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.view.backgroundColor = UIColor.clearColor;
+    self.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+}
+@end
+
+static __weak UIWindow *gOverlayWindow = nil;
+
+@interface CodexFabTarget : NSObject
++ (instancetype)shared;
+- (void)tapped:(UIButton *)sender;
+@end
+@implementation CodexFabTarget
++ (instancetype)shared {
+    static CodexFabTarget *s = nil;
+    if (!s) s = [CodexFabTarget new];
+    return s;
+}
+- (void)tapped:(UIButton *)sender {
+    UIViewController *top = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.windowLevel >= UIWindowLevelAlert) continue;
+        if (w.rootViewController) { top = w.rootViewController; break; }
+    }
+    if (!top) return;
+    while (top.presentedViewController) top = top.presentedViewController;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[CodexHomeVC new]];
+    [top presentViewController:nav animated:YES completion:nil];
+}
+@end
+
+static void CodexEnsureOverlay(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ CodexEnsureOverlay(); });
+        return;
+    }
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app) return;
+    // 找一个可见的普通窗口（用来取 windowScene）
+    UIWindow *host = nil;
+    for (UIWindow *w in app.windows) {
+        if (w == gOverlayWindow) continue;
+        if (w.hidden || w.alpha < 0.01) continue;
+        if (w.windowLevel >= UIWindowLevelAlert) continue;
+        if (w.bounds.size.width > 0 && w.bounds.size.height > 0) { host = w; break; }
+    }
+    if (!host) return;
+
+    UIWindow *ov = gOverlayWindow;
+    if (!ov) {
+        ov = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        ov.windowLevel = UIWindowLevelAlert - 1;
+        ov.backgroundColor = UIColor.clearColor;
+        ov.rootViewController = [CodexOverlayVC new];
+        ov.hidden = NO;
+        gOverlayWindow = ov;
+    }
+    if (@available(iOS 13.0, *)) {
+        if (host.windowScene && ov.windowScene != host.windowScene) ov.windowScene = host.windowScene;
+    }
+    if (ov.hidden) ov.hidden = NO;
+
+    UIButton *fab = [ov viewWithTag:0x115FAB];
+    if (!fab) {
+        CGFloat w = 58;
+        fab = [UIButton buttonWithType:UIButtonTypeCustom];
+        fab.tag = 0x115FAB;
+        fab.backgroundColor = [UIColor colorWithRed:1.0 green:0.55 blue:0.1 alpha:0.92];
+        fab.layer.cornerRadius = w / 2;
+        fab.layer.shadowColor = UIColor.blackColor.CGColor;
+        fab.layer.shadowOpacity = 0.35;
+        fab.layer.shadowOffset = CGSizeMake(0, 2);
+        fab.layer.shadowRadius = 4;
+        fab.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        fab.titleLabel.numberOfLines = 2;
+        fab.titleLabel.textAlignment = NSTextAlignmentCenter;
+        [fab setTitle:@"115\n增强" forState:UIControlStateNormal];
+        [fab setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        [fab addTarget:[CodexFabTarget shared] action:@selector(tapped:) forControlEvents:UIControlEventTouchUpInside];
+        [ov addSubview:fab];
+    }
+    CGFloat sw = ov.bounds.size.width, sh = ov.bounds.size.height;
+    CGRect f = fab.frame;
+    f.size = CGSizeMake(58, 58);
+    if (f.origin.x <= 0 || f.origin.x > sw) f.origin.x = sw - 58 - 6;
+    if (f.origin.y <= 0 || f.origin.y > sh - 60) f.origin.y = 140;
+    fab.frame = f;
+}
+
+__attribute__((constructor)) static void Codex115Init(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // 1 秒一次的自检：确保悬浮球浮在最上层（独立 overlay 窗口，带 windowScene）
+        NSTimer *t = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            CodexEnsureOverlay();
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+        for (int i = 0; i < 6; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.5 + i * 0.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                CodexEnsureOverlay();
+            });
+        }
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            CodexEnsureOverlay();
+        }];
+    });
+}

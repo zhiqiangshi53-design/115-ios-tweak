@@ -1,0 +1,40 @@
+name: build-ios-tweak
+
+on:
+  push:
+    paths:
+      - 'Codex115.m'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode / SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile Codex115.dylib (arm64 iOS)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 -w -c Codex115.m -o Codex115.o
+          clang -target arm64-apple-ios12.0 -isysroot "$SDK" -dynamiclib \
+            -install_name @executable_path/Codex115.dylib \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            -o Codex115.dylib Codex115.o
+          otool -L Codex115.dylib
+          lipo -info Codex115.dylib || true
+          shasum -a 256 Codex115.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Codex115-dylib
+          path: Codex115.dylib
+          retention-days: 7
