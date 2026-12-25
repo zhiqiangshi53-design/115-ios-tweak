@@ -285,10 +285,10 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
         id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSDictionary *root = [jo isKindOfClass:NSDictionary.class] ? jo : @{};
         NSDictionary *dat = [root[@"data"] isKindOfClass:NSDictionary.class] ? root[@"data"] : @{};
-        NSString *uid = root[@"user_id"] ?: root[@"userid"] ?: dat[@"user_id"] ?: dat[@"userid"] ?: dat[@"uid"];
-        NSString *ukey = root[@"userkey"] ?: root[@"user_key"] ?: dat[@"userkey"] ?: dat[@"user_key"];
-        if (![uid isKindOfClass:NSString.class] && ![uid isKindOfClass:NSNumber.class]) uid = nil;
-        if (![ukey isKindOfClass:NSString.class]) ukey = nil;
+        id uidRaw = root[@"user_id"] ?: root[@"userid"] ?: dat[@"user_id"] ?: dat[@"userid"] ?: dat[@"uid"];
+        NSString *uid = [uidRaw isKindOfClass:NSString.class] ? (NSString *)uidRaw : ([uidRaw isKindOfClass:NSNumber.class] ? [(NSNumber *)uidRaw stringValue] : nil);
+        id ukeyRaw = root[@"userkey"] ?: root[@"user_key"] ?: dat[@"userkey"] ?: dat[@"user_key"];
+        NSString *ukey = [ukeyRaw isKindOfClass:NSString.class] ? (NSString *)ukeyRaw : nil;
         if (!uid.length) uid = CodexCookieUID();
         CodexSubSaveLog([NSString stringWithFormat:@"[uploadinfo] HTTP %ld uid=%@ ukey=%@ resp=%@\n",
                          (long)([resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1),
