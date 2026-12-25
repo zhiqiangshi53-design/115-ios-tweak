@@ -350,9 +350,10 @@ static void CodexFindPickcodeInFolder(NSString *cid, NSString *fileName, void (^
             if (![it isKindOfClass:NSDictionary.class]) continue;
             id fnObj = it[@"file_name"]; if (![fnObj isKindOfClass:NSString.class]) fnObj = it[@"n"];
             if (![fnObj isKindOfClass:NSString.class]) continue;
-            if ([fnObj.lowercaseString isEqualToString:fileName.lowercaseString]) {
+            NSString *fnm = (NSString *)fnObj;
+            if ([fnm.lowercaseString isEqualToString:fileName.lowercaseString]) {
                 id pc = it[@"pc"] ?: it[@"pickcode"] ?: it[@"pick_code"];
-                if ([pc isKindOfClass:NSString.class] && [pc length]) { pick = pc; break; }
+                if ([pc isKindOfClass:NSString.class] && [pc length]) { pick = (NSString *)pc; break; }
             }
         }
         CodexSubSaveLog([NSString stringWithFormat:@"[pick lookup] HTTP %ld state=%@ count=%lu found=%@ resp=%@\n", (long)code, root[@"state"] ?: @"-", (unsigned long)arr.count, pick.length ? pick : @"-", CodexAbbrev(data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"", 260)]);
@@ -1570,23 +1571,34 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
         NSDictionary *d = [root[@"data"] isKindOfClass:NSDictionary.class] ? root[@"data"] : @{};
         NSArray *list = [d[@"list"] isKindOfClass:NSArray.class] ? d[@"list"] : @[];
         NSString *sid = nil, *title = nil;
+        NSString *baseName = CodexStripExt(cloudName).lowercaseString;
         for (id it in list) {
             if (![it isKindOfClass:NSDictionary.class]) continue;
             NSString *fn2 = it[@"file_name"];
             if (![fn2 isKindOfClass:NSString.class]) fn2 = @"";
             NSString *tt = it[@"title"];
-            if ([fn2.lowercaseString isEqualToString:cloudName.lowercaseString] || [tt.lowercaseString isEqualToString:cloudName.lowercaseString]) {
-                sid = it[@"sid"]; title = tt;
+            if (![tt isKindOfClass:NSString.class]) tt = @"";
+            NSString *sidRaw = it[@"sid"];
+            NSString *sidStr = [sidRaw isKindOfClass:NSString.class] ? (NSString *)sidRaw : ([sidRaw isKindOfClass:NSNumber.class] ? [(NSNumber *)sidRaw stringValue] : @"");
+            if (!sidStr.length) continue;
+            NSString *fnl = fn2.lowercaseString, *ttl = tt.lowercaseString;
+            if ([fnl isEqualToString:cloudName.lowercaseString] || [ttl isEqualToString:cloudName.lowercaseString] || [ttl isEqualToString:baseName] || (baseName.length && [fnl isEqualToString:[baseName stringByAppendingPathExtension:@"srt"]])) {
+                sid = sidStr; title = tt.length ? tt : fn2;
                 break;
             }
         }
         if (!sid.length) {
-            // 没有完全同名时，退而取列表里第一个外挂 srt
+            // 没有完全同名时，退而取列表里第一个外挂 srt（is_caption_map=1 或 file_name 以 .srt 结尾）
             for (id it in list) {
                 if (![it isKindOfClass:NSDictionary.class]) continue;
                 NSString *fn2 = it[@"file_name"];
-                if ([fn2 isKindOfClass:NSString.class] && [[fn2 lowercaseString] hasSuffix:@".srt"]) {
-                    sid = it[@"sid"]; title = fn2;
+                if (![fn2 isKindOfClass:NSString.class]) fn2 = @"";
+                id cm = it[@"is_caption_map"];
+                BOOL mapped = [cm respondsToSelector:@selector(intValue)] && [cm intValue] == 1;
+                id sidRaw = it[@"sid"];
+                NSString *sidStr = [sidRaw isKindOfClass:NSString.class] ? (NSString *)sidRaw : ([sidRaw isKindOfClass:NSNumber.class] ? [(NSNumber *)sidRaw stringValue] : @"");
+                if (sidStr.length && (mapped || [fn2.lowercaseString hasSuffix:@".srt"])) {
+                    sid = sidStr; title = fn2.length ? fn2 : @"srt";
                     break;
                 }
             }
