@@ -2,6 +2,9 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <CommonCrypto/CommonHMAC.h>
+#import <CommonCrypto/CommonCryptor.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -17,6 +20,8 @@ static void CodexDiag(NSString *line);
 static void CodexEnsureOverlay(void);
 static void CodexSubSaveLog(NSString *s);
 static void CodexDumpSubtitleClasses(void);
+static NSString *CodexCookies115(void);
+static id CodexObjIvar(id obj, NSString *name);
 static UIWindow *gOverlayWindow;   // v14：供前置声明使用
 
 #pragma mark - helpers
@@ -32,6 +37,385 @@ static NSString *CodexAbbrev(NSString *s, NSUInteger n) {
     if (t.length <= n) return t;
     return [[t substringToIndex:n] stringByAppendingString:@"…"];
 }
+
+#pragma mark - v15: 115 小文件上传（把字幕直接传进当前网盘文件夹）
+
+static const uint8_t kUpAesKey[16] = {0xfb,0x1a,0x19,0xd6,0x52,0xf5,0xaa,0xf7,0xbc,0x65,0x1d,0x0f,0x69,0xbf,0x42,0x2f};
+static const uint8_t kUpAesIv[16]  = {0x69,0xbf,0x42,0x2f,0x49,0x96,0x05,0x50,0xa0,0xad,0x44,0xec,0x34,0x46,0xcb,0x4c};
+static const uint8_t kUpPubKey[30] = {0x1d,0x03,0x0e,0x80,0xa1,0x78,0xdc,0xee,0xce,0xcd,0xa3,0x77,0xde,0x12,0x8d,0x8e,0xd9,0xdd,0xcf,0x55,0xae,0x61,0xed,0x46,0xea,0x12,0x1a,0x1c,0xfc,0x81};
+static const uint8_t kMd5Salt[20]  = {0x51,0x63,0x6c,0x6d,0x38,0x4d,0x47,0x57,0x55,0x76,0x35,0x39,0x54,0x6e,0x72,0x52,0x30,0x58,0x50,0x67};
+static const uint8_t kCrcSalt[21]  = {0x5e,0x6a,0x3e,0x57,0x44,0x33,0x4b,0x72,0x3f,0x4a,0x32,0x67,0x4c,0x46,0x6a,0x44,0x34,0x57,0x32,0x79,0x40};
+static NSString *const kUploadUA = @"Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_android/36.2.28";
+
+static NSString *CodexHexStr(NSData *d, BOOL upper) {
+    if (!d.length) return @"";
+    const uint8_t *p = (const uint8_t *)d.bytes;
+    const char *fmt = upper ? "%02X" : "%02x";
+    NSMutableString *s = [NSMutableString stringWithCapacity:d.length * 2];
+    for (NSUInteger i = 0; i < d.length; i++) [s appendFormat:[NSString stringWithUTF8String:fmt], p[i]];
+    return s;
+}
+static NSString *CodexHexLower(NSData *d) { return CodexHexStr(d, NO); }
+static NSString *CodexHexUpper(NSData *d) { return CodexHexStr(d, YES); }
+
+static NSData *CodexSHA1Data(NSData *d) {
+    unsigned char md[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(d.bytes, (CC_LONG)d.length, md);
+    return [NSData dataWithBytes:md length:sizeof(md)];
+}
+static NSData *CodexMD5Data(NSData *d) {
+    unsigned char md[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(d.bytes, (CC_LONG)d.length, md);
+    return [NSData dataWithBytes:md length:sizeof(md)];
+}
+static NSString *CodexHMACSHA1B64(NSString *key, NSData *msg) {
+    unsigned char hmac[CC_SHA1_DIGEST_LENGTH];
+    NSData *kd = [key dataUsingEncoding:NSUTF8StringEncoding];
+    CCHmac(kCCHmacAlgSHA1, kd.bytes, (size_t)kd.length, msg.bytes, (size_t)msg.length, hmac);
+    return [[NSData dataWithBytes:hmac length:sizeof(hmac)] base64EncodedStringWithOptions:0];
+}
+static NSData *CodexAES128CBC(NSData *in, BOOL enc) {
+    if (!in) return nil;
+    NSMutableData *out = [NSMutableData dataWithLength:in.length + kCCBlockSizeAES128];
+    size_t moved = 0;
+    CCCryptorStatus st = CCCrypt(enc ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+                                 kUpAesKey, sizeof(kUpAesKey), kUpAesIv,
+                                 in.bytes, in.length, out.mutableBytes, out.length, &moved);
+    if (st != kCCSuccess) return nil;
+    out.length = moved;
+    return out;
+}
+static NSData *CodexLZ4BlockDecompress(NSData *src) {
+    if (!src.length) return nil;
+    const uint8_t *s = (const uint8_t *)src.bytes;
+    NSUInteger sl = src.length, sp = 0;
+    NSMutableData *dest = [NSMutableData dataWithCapacity:sl * 12 + 1024];
+    while (sp < sl) {
+        uint8_t token = s[sp++];
+        NSUInteger lit = token >> 4;
+        if (lit == 15) {
+            while (sp < sl) { uint8_t b = s[sp++]; lit += b; if (b != 255) break; }
+        }
+        if (lit) {
+            if (sp + lit > sl) lit = sl - sp;
+            if (lit) { [dest appendBytes:(s + sp) length:lit]; sp += lit; }
+        }
+        if (sp >= sl) break;
+        if (sp + 2 > sl) break;
+        NSUInteger offset = (NSUInteger)s[sp] | ((NSUInteger)s[sp + 1] << 8);
+        sp += 2;
+        NSUInteger mlen = token & 0x0F;
+        if (mlen == 15) {
+            while (sp < sl) { uint8_t b = s[sp++]; mlen += b; if (b != 255) break; }
+        }
+        mlen += 4;
+        if (!offset || offset > dest.length) break;
+        for (NSUInteger k = 0; k < mlen; k++) {
+            const uint8_t *db = (const uint8_t *)dest.bytes;
+            uint8_t b = db[dest.length - offset];
+            [dest appendBytes:&b length:1];
+        }
+    }
+    return dest;
+}
+static NSData *CodexDecryptUploadResp(NSData *raw) {
+    NSData *dec = CodexAES128CBC(raw, NO);
+    if (!dec.length) return nil;
+    return CodexLZ4BlockDecompress(dec);
+}
+static uint32_t CodexCRC32(NSData *d) {
+    uint32_t c = 0xFFFFFFFF;
+    const uint8_t *p = (const uint8_t *)d.bytes;
+    for (NSUInteger i = 0; i < d.length; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1)));
+    }
+    return c ^ 0xFFFFFFFF;
+}
+static NSString *CodexUploadKEC(long long t) {
+    uint8_t buf[48];
+    int i = 0;
+    memcpy(buf, kUpPubKey, 15); i = 15;
+    buf[i++] = 0x00; buf[i++] = 0x73; buf[i++] = 0; buf[i++] = 0; buf[i++] = 0;
+    buf[i++] = (uint8_t)(t & 0xff); buf[i++] = (uint8_t)((t >> 8) & 0xff);
+    buf[i++] = (uint8_t)((t >> 16) & 0xff); buf[i++] = (uint8_t)((t >> 24) & 0xff);
+    memcpy(buf + i, kUpPubKey + 15, 15); i += 15;
+    buf[i++] = 0x00; buf[i++] = 0x01; buf[i++] = 0; buf[i++] = 0; buf[i++] = 0;
+    NSData *head = [NSData dataWithBytes:buf length:(NSUInteger)i];
+    NSMutableData *crcIn = [NSMutableData dataWithBytes:kCrcSalt length:sizeof(kCrcSalt)];
+    [crcIn appendData:head];
+    uint32_t crc = CodexCRC32(crcIn);
+    buf[i++] = (uint8_t)(crc & 0xff); buf[i++] = (uint8_t)((crc >> 8) & 0xff);
+    buf[i++] = (uint8_t)((crc >> 16) & 0xff); buf[i++] = (uint8_t)((crc >> 24) & 0xff);
+    return [[NSData dataWithBytes:buf length:48] base64EncodedStringWithOptions:0];
+}
+static NSString *CodexPlusEncode(NSString *s) {
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *p = (const uint8_t *)d.bytes;
+    NSMutableString *out = [NSMutableString stringWithCapacity:d.length * 3];
+    for (NSUInteger i = 0; i < d.length; i++) {
+        uint8_t c = p[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') {
+            [out appendFormat:@"%c", c];
+        } else if (c == ' ') {
+            [out appendString:@"+"];
+        } else {
+            [out appendFormat:@"%%%02X", c];
+        }
+    }
+    return out;
+}
+static NSString *CodexFormEncodeSorted(NSDictionary *d) {
+    NSArray *keys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *k in keys) {
+        id v = d[k];
+        if (!v) continue;
+        NSString *sv = [v isKindOfClass:NSString.class] ? (NSString *)v : [(NSNumber *)v stringValue];
+        if (!sv.length) continue;
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", CodexPlusEncode(k), CodexPlusEncode(sv)]];
+    }
+    return [parts componentsJoinedByString:@"&"];
+}
+static NSDictionary *CodexUploadBuildPayload(NSString *fileid, NSString *filename, long long fsize,
+                                             NSString *cid, NSString *uid, NSString *ukey,
+                                             NSString *signKey, NSString *signVal, long long t) {
+    NSString *target = [@"U_1_" stringByAppendingString:cid];
+    NSString *innerSrc = [NSString stringWithFormat:@"%@%@%@0", uid, fileid, target];
+    NSString *inner = CodexHexLower(CodexSHA1Data([innerSrc dataUsingEncoding:NSASCIIStringEncoding]));
+    NSMutableData *hd = [NSMutableData dataWithData:[ukey dataUsingEncoding:NSASCIIStringEncoding]];
+    [hd appendData:[inner dataUsingEncoding:NSASCIIStringEncoding]];
+    [hd appendData:[@"000000" dataUsingEncoding:NSASCIIStringEncoding]];
+    NSString *sig = CodexHexUpper(CodexSHA1Data(hd));
+    NSString *ts = [NSString stringWithFormat:@"%@%lld%@%@%@%lld", fileid, fsize, signKey ?: @"", signVal ?: @"", uid, t];
+    NSMutableData *td = [NSMutableData dataWithBytes:kMd5Salt length:sizeof(kMd5Salt)];
+    [td appendData:[ts dataUsingEncoding:NSASCIIStringEncoding]];
+    NSString *uidMd5 = CodexHexLower(CodexMD5Data([uid dataUsingEncoding:NSASCIIStringEncoding]));
+    [td appendData:[uidMd5 dataUsingEncoding:NSASCIIStringEncoding]];
+    [td appendData:[@"36.2.28" dataUsingEncoding:NSASCIIStringEncoding]];
+    NSString *tok = CodexHexLower(CodexMD5Data(td));
+    NSMutableDictionary *pd = [NSMutableDictionary dictionary];
+    pd[@"fileid"] = fileid;
+    pd[@"filename"] = filename;
+    pd[@"filesize"] = @(fsize).stringValue;
+    pd[@"target"] = target;
+    pd[@"userid"] = uid;
+    pd[@"userkey"] = ukey;
+    pd[@"appversion"] = @"36.2.28";
+    pd[@"topupload"] = @"true";
+    pd[@"t"] = @(t).stringValue;
+    pd[@"sig"] = sig;
+    pd[@"token"] = tok;
+    if (signKey.length) pd[@"sign_key"] = signKey;
+    if (signVal.length) pd[@"sign_val"] = signVal;
+    NSString *plain = CodexFormEncodeSorted(pd);
+    NSData *enc = CodexAES128CBC([plain dataUsingEncoding:NSUTF8StringEncoding], YES);
+    return @{@"body": enc ?: [NSData data], @"k_ec": CodexUploadKEC(t)};
+}
+static NSString *CodexHTTPDate(void) {
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+    df.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"GMT"];
+    df.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss 'GMT'";
+    return [df stringFromDate:[NSDate date]];
+}
+static NSString *CodexCookieUID(void) {
+    NSString *ck = CodexCookies115();
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(?:^|;\\s*)UID=([^;]+)" options:0 error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:ck options:0 range:NSMakeRange(0, ck.length)];
+    if (m && m.numberOfRanges > 1) return [ck substringWithRange:[m rangeAtIndex:1]];
+    return @"";
+}
+static NSDictionary *CodexCurrentVideoMeta(void) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    @try {
+        UIViewController *vc = gPlayerVC;
+        if (!vc) return out;
+        id ps = nil;
+        @try { ps = [vc valueForKey:@"playerService"]; } @catch (NSException *e) {}
+        if (!ps) return out;
+        @try {
+            id fn = [ps valueForKey:@"fileName"];
+            if ([fn isKindOfClass:NSString.class] && [fn length]) out[@"fileName"] = fn;
+        } @catch (NSException *e) {}
+        id mi = nil;
+        @try { mi = [ps valueForKey:@"movieItem"]; } @catch (NSException *e) {}
+        if (!mi) mi = CodexObjIvar(ps, @"movieItem");
+        if (mi) {
+            id p = CodexObjIvar(mi, @"pickcode");
+            if (!p) { for (NSString *k in @[@"pickCode", @"pickcode", @"pick_code"]) { @try { p = [mi valueForKey:k]; } @catch (NSException *e) {} if (p) break; } }
+            if ([p isKindOfClass:NSString.class] && [p length]) out[@"pickcode"] = p;
+            else if ([p isKindOfClass:NSNumber.class]) out[@"pickcode"] = [(NSNumber *)p stringValue];
+            id fn2 = CodexObjIvar(mi, @"fileName");
+            if ([fn2 isKindOfClass:NSString.class] && [fn2 length]) out[@"fileName"] = fn2;
+        }
+    } @catch (NSException *e) {}
+    return out;
+}
+
+@interface Codex115Uploader : NSObject
+@property (nonatomic, copy) NSString *cid;
+@property (nonatomic, copy) NSString *fileName;
+@property (nonatomic, copy) NSString *cloudName;
+@property (nonatomic, copy) NSString *uid;
+@property (nonatomic, copy) NSString *ukey;
+@property (nonatomic, copy) NSString *fileid;
+@property (nonatomic, strong) NSData *fileData;
+@property (nonatomic, copy) void (^completion)(BOOL ok, NSString *msg);
+@end
+@implementation Codex115Uploader
+
+- (NSMutableURLRequest *)reqURL:(NSString *)url method:(NSString *)method {
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    r.HTTPMethod = method;
+    r.timeoutInterval = 30;
+    [r setValue:kUploadUA forHTTPHeaderField:@"User-Agent"];
+    NSString *ck = CodexCookies115();
+    if (ck.length) [r setValue:ck forHTTPHeaderField:@"Cookie"];
+    return r;
+}
+
+- (void)start { [self fetchUploadInfo]; }
+
+- (void)fetchUploadInfo {
+    NSMutableURLRequest *req = [self reqURL:@"https://webapi.115.com/files/uploadinfo?app_id=0" method:@"GET"];
+    [req setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *txt = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *root = [jo isKindOfClass:NSDictionary.class] ? jo : @{};
+        NSDictionary *dat = [root[@"data"] isKindOfClass:NSDictionary.class] ? root[@"data"] : @{};
+        NSString *uid = root[@"user_id"] ?: root[@"userid"] ?: dat[@"user_id"] ?: dat[@"userid"] ?: dat[@"uid"];
+        NSString *ukey = root[@"userkey"] ?: root[@"user_key"] ?: dat[@"userkey"] ?: dat[@"user_key"];
+        if (![uid isKindOfClass:NSString.class] && ![uid isKindOfClass:NSNumber.class]) uid = nil;
+        if (![ukey isKindOfClass:NSString.class]) ukey = nil;
+        if (!uid.length) uid = CodexCookieUID();
+        CodexSubSaveLog([NSString stringWithFormat:@"[uploadinfo] HTTP %ld uid=%@ ukey=%@ resp=%@\n",
+                         (long)([resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1),
+                         uid ?: @"-", ukey.length ? @"yes" : @"no", CodexAbbrev(txt, 300)]);
+        if (!uid.length || !ukey.length) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.completion(NO, [NSString stringWithFormat:@"取上传凭据失败(HTTP %ld)%@", (long)([resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1), err.localizedDescription ?: @""]);
+            });
+            return;
+        }
+        self.uid = uid;
+        self.ukey = ukey;
+        [self initUploadWithSignKey:@"" signVal:@""];
+    }] resume];
+}
+
+- (void)initUploadWithSignKey:(NSString *)signKey signVal:(NSString *)signVal {
+    long long t = (long long)[[NSDate date] timeIntervalSince1970];
+    NSDictionary *p = CodexUploadBuildPayload(self.fileid, self.cloudName, (long long)self.fileData.length,
+                                              self.cid, self.uid, self.ukey, signKey ?: @"", signVal ?: @"", t);
+    NSString *url = [NSString stringWithFormat:@"https://uplb.115.com/4.0/initupload.php?k_ec=%@", CodexEnc(p[@"k_ec"])];
+    NSMutableURLRequest *req = [self reqURL:url method:@"POST"];
+    [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = p[@"body"];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1;
+        NSData *dec = CodexDecryptUploadResp(data);
+        NSString *dtxt = dec ? [[NSString alloc] initWithData:dec encoding:NSUTF8StringEncoding] : @"";
+        CodexSubSaveLog([NSString stringWithFormat:@"[initupload] HTTP %ld dec=%@\n", (long)code, CodexAbbrev(dtxt, 400)]);
+        id jo = dec ? [NSJSONSerialization JSONObjectWithData:dec options:0 error:nil] : nil;
+        NSDictionary *r = [jo isKindOfClass:NSDictionary.class] ? jo : nil;
+        if (!r) {
+            dispatch_async(dispatch_get_main_queue(), ^{ self.completion(NO, [NSString stringWithFormat:@"上传初始化失败(HTTP %ld)", (long)code]); });
+            return;
+        }
+        NSInteger status = [r[@"status"] respondsToSelector:@selector(integerValue)] ? [r[@"status"] integerValue] : -1;
+        if (status == 7) {
+            NSString *sk = r[@"sign_key"];
+            NSString *check = r[@"sign_check"];
+            NSArray *parts = [check isKindOfClass:NSString.class] ? [check componentsSeparatedByString:@"-"] : @[];
+            NSMutableString *sv = [NSMutableString string];
+            if (parts.count >= 2) {
+                long long a = [parts[0] longLongValue], b = [parts[1] longLongValue];
+                if (a < 0) a = 0;
+                if (b >= (long long)self.fileData.length) b = (long long)self.fileData.length - 1;
+                if (b >= a) sv = [CodexHexUpper(CodexSHA1Data([self.fileData subdataWithRange:NSMakeRange((NSUInteger)a, (NSUInteger)(b - a + 1))])) mutableCopy];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (sk.length && sv.length) [self initUploadWithSignKey:sk signVal:sv];
+                else self.completion(NO, @"上传二次校验参数异常");
+            });
+            return;
+        }
+        if (status == 2) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.completion(YES, [NSString stringWithFormat:@"秒传成功 pickcode=%@", r[@"pickcode"] ?: @""]);
+            });
+            return;
+        }
+        if (status == 1) {
+            NSDictionary *cb = [r[@"callback"] isKindOfClass:NSDictionary.class] ? r[@"callback"] : nil;
+            NSString *object = [r[@"object"] isKindOfClass:NSString.class] ? r[@"object"] : @"";
+            if (!object.length || !cb) {
+                dispatch_async(dispatch_get_main_queue(), ^{ self.completion(NO, @"上传初始化缺少 object/callback"); });
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self fetchOSSTokenThenUploadObject:object callback:cb];
+            });
+            return;
+        }
+        NSString *sm = r[@"statusmsg"] ?: r[@"message"] ?: @"未知错误";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.completion(NO, [NSString stringWithFormat:@"上传初始化失败 status=%ld %@", (long)status, sm]);
+        });
+    }] resume];
+}
+
+- (void)fetchOSSTokenThenUploadObject:(NSString *)object callback:(NSDictionary *)cb {
+    NSMutableURLRequest *req = [self reqURL:@"https://uplb.115.com/3.0/gettoken.php" method:@"GET"];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *tk = [jo isKindOfClass:NSDictionary.class] ? jo : nil;
+        NSString *akid = tk[@"AccessKeyId"], *aksec = tk[@"AccessKeySecret"], *sectok = tk[@"SecurityToken"];
+        if (![akid isKindOfClass:NSString.class] || ![aksec isKindOfClass:NSString.class] || ![sectok isKindOfClass:NSString.class]) {
+            CodexSubSaveLog([NSString stringWithFormat:@"[oss token] fail %@\n", CodexAbbrev(data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"", 200)]);
+            dispatch_async(dispatch_get_main_queue(), ^{ self.completion(NO, @"取 OSS 上传令牌失败"); });
+            return;
+        }
+        id cb1 = cb[@"callback"], cb2 = cb[@"callback_var"];
+        NSString *cbs = [cb1 isKindOfClass:NSString.class] ? cb1 : (cb1 ? [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:cb1 options:0 error:nil] encoding:NSUTF8StringEncoding] : @"");
+        NSString *cbv = [cb2 isKindOfClass:NSString.class] ? cb2 : (cb2 ? [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:cb2 options:0 error:nil] encoding:NSUTF8StringEncoding] : @"");
+        NSString *cbB64 = [[cbs dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0] ?: @"";
+        NSString *cbvB64 = [[cbv dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0] ?: @"";
+        NSString *date = CodexHTTPDate();
+        NSString *ctype = @"application/octet-stream";
+        NSMutableString *canon = [NSMutableString stringWithFormat:@"PUT\n\n%@\n%@\n", ctype, date];
+        [canon appendFormat:@"x-oss-callback:%@\n", cbB64];
+        [canon appendFormat:@"x-oss-callback-var:%@\n", cbvB64];
+        [canon appendFormat:@"x-oss-security-token:%@\n", sectok];
+        [canon appendFormat:@"/fhnfile/%@", object];
+        NSString *sig = CodexHMACSHA1B64(aksec, [canon dataUsingEncoding:NSUTF8StringEncoding]);
+        NSString *objPath = [object stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/?&="]] ?: object;
+        NSString *url = [@"http://fhnfile.oss-cn-shenzhen.aliyuncs.com/" stringByAppendingString:objPath];
+        NSMutableURLRequest *put = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+        put.HTTPMethod = @"PUT";
+        put.timeoutInterval = 40;
+        [put setValue:date forHTTPHeaderField:@"Date"];
+        [put setValue:ctype forHTTPHeaderField:@"Content-Type"];
+        [put setValue:cbB64 forHTTPHeaderField:@"x-oss-callback"];
+        [put setValue:cbvB64 forHTTPHeaderField:@"x-oss-callback-var"];
+        [put setValue:sectok forHTTPHeaderField:@"x-oss-security-token"];
+        [put setValue:[NSString stringWithFormat:@"OSS %@:%@", akid, sig] forHTTPHeaderField:@"Authorization"];
+        put.HTTPBody = self.fileData;
+        [[[NSURLSession sharedSession] dataTaskWithRequest:put completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1;
+            NSString *txt = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+            CodexSubSaveLog([NSString stringWithFormat:@"[oss put] HTTP %ld err=%@ resp=%@\n", (long)code, err.localizedDescription ?: @"-", CodexAbbrev(txt, 300)]);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (code >= 200 && code < 300) self.completion(YES, @"上传完成");
+                else self.completion(NO, [NSString stringWithFormat:@"上传到 115 失败(HTTP %ld)", (long)code]);
+            });
+        }] resume];
+    }] resume];
+}
+
+@end
 
 #pragma mark - runtime introspection (cid / diag)
 
@@ -751,6 +1135,9 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
 @property (nonatomic, strong) UILabel *status;
 @property (nonatomic, strong) NSArray *items;
 @property (nonatomic, assign) BOOL searching;
+- (void)saveSubtitleToCloud:(NSString *)subURL fileName:(NSString *)fn;
+- (void)bindSubtitleToVideo:(NSString *)vpick cloudName:(NSString *)cloudName;
+- (void)setUserSubtitle:(NSString *)sid pickcode:(NSString *)vpick title:(NSString *)title;
 @end
 
 @implementation CodexSubVC
@@ -991,31 +1378,124 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
         self.status.text = @"字幕已存本机；但未识别网盘目录 cid，未存回网盘（点右上角「网盘目录」可手动填）";
         return;
     }
-    // 用 115 云下载(add_task_urls) 带 wp_path_id 直接落盘到当前目录
-    NSString *body = [NSString stringWithFormat:@"wp_path_id=%@&url[0]=%@", CodexEnc(cid), CodexEnc(subURL)];
-    CodexSubSaveLog([NSString stringWithFormat:@"[%s] POST add_task_urls cid=%@\nurl=%@\n", __TIME__, cid, subURL]);
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kAddUrls]];
-    req.HTTPMethod = @"POST";
-    req.timeoutInterval = 30;
-    [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *localPath = [NSHomeDirectory() stringByAppendingPathComponent:
+                           [@"Documents/CodexSubtitles" stringByAppendingPathComponent:fn]];
+    NSData *data = [fm contentsAtPath:localPath];
+    if (!data.length) {
+        self.status.text = @"本机字幕文件读取失败，无法上传";
+        return;
+    }
+    NSDictionary *meta = CodexCurrentVideoMeta();
+    NSString *vfn = [meta[@"fileName"] isKindOfClass:NSString.class] ? meta[@"fileName"] : @"";
+    NSString *vpick = [meta[@"pickcode"] isKindOfClass:NSString.class] ? meta[@"pickcode"] : @"";
+    NSString *ext = fn.pathExtension.length ? fn.pathExtension.lowercaseString : @"srt";
+    // 上传到网盘的名字与视频同名（仅扩展名换成字幕扩展名），115 才会当成该视频的外挂字幕自动识别
+    NSString *vbase = vfn.length ? CodexStripExt(vfn) : CodexStripExt(fn);
+    if (!vbase.length) vbase = CodexStripExt(fn);
+    NSString *cloudName = [vbase stringByAppendingPathExtension:ext] ?: fn;
+    CodexSubSaveLog([NSString stringWithFormat:@"[%s] v15 upload start cid=%@ local=%@ cloud=%@ videoPick=%@ size=%lu\n",
+                     __TIME__, cid, fn, cloudName, vpick.length ? vpick : @"-", (unsigned long)data.length]);
+    self.status.text = [NSString stringWithFormat:@"正在把 %@ 上传到网盘当前目录…", cloudName];
+    Codex115Uploader *up = [Codex115Uploader new];
+    up.cid = cid;
+    up.fileName = cloudName;
+    up.cloudName = cloudName;
+    up.fileData = data;
+    up.fileid = CodexHexUpper(CodexSHA1Data(data));
+    __weak CodexSubVC *ws = self;
+    up.completion = ^(BOOL ok, NSString *msg) {
+        if (!ok) {
+            ws.status.text = [NSString stringWithFormat:@"存回网盘失败：%@（本地已保存 %@）", msg ?: @"", fn];
+            CodexToast(ws.view, @"本地已下载，上传网盘失败");
+            return;
+        }
+        ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到当前目录，正在设为该视频默认字幕…", cloudName];
+        [ws bindSubtitleToVideo:vpick cloudName:cloudName];
+    };
+    [up start];
+}
+
+- (void)bindSubtitleToVideo:(NSString *)vpick cloudName:(NSString *)cloudName {
+    if (!vpick.length) {
+        self.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘当前目录（未取到视频 pickcode，重新打开视频在字幕列表里选择即可）", cloudName];
+        return;
+    }
+    NSString *url = [NSString stringWithFormat:@"https://webapi.115.com/movies/subtitle?pickcode=%@", CodexEnc(vpick)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    req.timeoutInterval = 20;
+    [req setValue:kUploadUA forHTTPHeaderField:@"User-Agent"];
     [req setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
-    [req setValue:@"XMLHttpRequest" forHTTPHeaderField:@"X-Requested-With"];
-    req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
     NSString *ck = CodexCookies115();
     if (ck.length) [req setValue:ck forHTTPHeaderField:@"Cookie"];
     __weak CodexSubVC *ws = self;
-    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSString *resp = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
-        NSInteger code = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : -1;
-        NSArray<NSNumber *> *r = CodexParseAddResponse(resp);
-        BOOL ok = (r[0].integerValue > 0);
-        CodexSubSaveLog([NSString stringWithFormat:@"resp HTTP %ld err=%@\n%@\n", (long)code, error ? error.localizedDescription : @"-", CodexAbbrev(resp, 400)]);
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *txt = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        CodexSubSaveLog([NSString stringWithFormat:@"[subtitle list] HTTP %ld resp=%@\n",
+                         (long)([resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1), CodexAbbrev(txt, 600)]);
+        id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *root = [jo isKindOfClass:NSDictionary.class] ? jo : @{};
+        NSDictionary *d = [root[@"data"] isKindOfClass:NSDictionary.class] ? root[@"data"] : @{};
+        NSArray *list = [d[@"list"] isKindOfClass:NSArray.class] ? d[@"list"] : @[];
+        NSString *sid = nil, *title = nil;
+        for (id it in list) {
+            if (![it isKindOfClass:NSDictionary.class]) continue;
+            NSString *fn2 = it[@"file_name"];
+            if (![fn2 isKindOfClass:NSString.class]) fn2 = @"";
+            NSString *tt = it[@"title"];
+            if ([fn2.lowercaseString isEqualToString:cloudName.lowercaseString] || [tt.lowercaseString isEqualToString:cloudName.lowercaseString]) {
+                sid = it[@"sid"]; title = tt;
+                break;
+            }
+        }
+        if (!sid.length) {
+            // 没有完全同名时，退而取列表里第一个外挂 srt
+            for (id it in list) {
+                if (![it isKindOfClass:NSDictionary.class]) continue;
+                NSString *fn2 = it[@"file_name"];
+                if ([fn2 isKindOfClass:NSString.class] && [[fn2 lowercaseString] hasSuffix:@".srt"]) {
+                    sid = it[@"sid"]; title = fn2;
+                    break;
+                }
+            }
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
-            NSString *tail = CodexAbbrev(resp, 160);
-            if (error) tail = error.localizedDescription ?: tail;
-            ws.status.text = [NSString stringWithFormat:@"%@（cid=%@，HTTP %ld）%@",
-                              ok ? @"字幕已提交存回网盘当前目录" : @"存回网盘失败", cid, (long)code, tail];
-            CodexToast(ws.view, ok ? @"字幕已下载并存回网盘" : @"本地已下载，存回网盘失败");
+            if (!sid.length) {
+                ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘目录，但字幕列表暂未出现（可退出重进视频再看字幕列表）", cloudName];
+                return;
+            }
+            [ws setUserSubtitle:sid pickcode:vpick title:title ?: cloudName];
+        });
+    }] resume];
+}
+
+- (void)setUserSubtitle:(NSString *)sid pickcode:(NSString *)vpick title:(NSString *)title {
+    NSString *body = [NSString stringWithFormat:@"pick_code=%@&sid=%@&action=set", CodexEnc(vpick), CodexEnc(sid)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://webapi.115.com/movies/user_subtitle"]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 20;
+    [req setValue:kUploadUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"XMLHttpRequest" forHTTPHeaderField:@"X-Requested-With"];
+    NSString *ck = CodexCookies115();
+    if (ck.length) [req setValue:ck forHTTPHeaderField:@"Cookie"];
+    req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+    __weak CodexSubVC *ws = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *txt = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1;
+        CodexSubSaveLog([NSString stringWithFormat:@"[user_subtitle set] HTTP %ld resp=%@\n", (long)code, CodexAbbrev(txt, 300)]);
+        id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        BOOL ok = ([jo isKindOfClass:NSDictionary.class] && [jo[@"state"] respondsToSelector:@selector(boolValue)] && [jo[@"state"] boolValue]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ok) {
+                ws.status.text = [NSString stringWithFormat:@"已上传并设为当前视频的默认字幕：%@（退出重进视频即自动加载）", title];
+                CodexToast(ws.view, @"字幕已存回网盘并设为默认字幕");
+            } else {
+                ws.status.text = [NSString stringWithFormat:@"已上传字幕文件，但设为默认字幕失败(HTTP %ld)：%@", (long)code, CodexAbbrev(txt, 140)];
+                CodexToast(ws.view, @"字幕已存入网盘");
+            }
         });
     }] resume];
 }
