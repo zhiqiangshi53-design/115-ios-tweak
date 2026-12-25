@@ -225,7 +225,8 @@ static NSString *CodexScanVCTree(UIViewController *vc, NSMutableSet *seen, NSMut
     [seen addObject:key];
     NSString *cn = NSStringFromClass([vc class]);
     if (tr && tr.length < 4000) [tr appendFormat:@"vcTree %@\n", cn];
-    NSString *d = CodexScanIvarsHint(vc, seen, why, tr, 0);
+    // v13：注意用独立的 seen（vetree 用的 seen 里已经放了 vc 自己，复用会被直接判重跳过 → v12 扫描什么都没扫出来）
+    NSString *d = CodexScanIvarsHint(vc, [NSMutableSet set], why, tr, 0);
     if (d) { if (why) [why appendFormat:@" @%@", cn]; return d; }
     if ([vc isKindOfClass:UITabBarController.class]) {
         d = CodexScanVCTree(((UITabBarController *)vc).selectedViewController, seen, why, tr, depth + 1);
@@ -288,7 +289,13 @@ static NSArray *CodexPlayerObjects(void) {
     // v12：打开播放器的上一页（网盘文件列表页）很可能才持有当前目录 id
     id fvc = CodexObjIvar(vc, @"fromVC");
     if (!fvc) { @try { fvc = [vc valueForKey:@"fromVC"]; } @catch (NSException *e) {} }
-    if (fvc && [fvc isKindOfClass:UIViewController.class] && ![arr containsObject:fvc]) [arr addObject:fvc];
+    if (fvc && [fvc isKindOfClass:UIViewController.class] && ![arr containsObject:fvc]) {
+        [arr addObject:fvc];
+        // 文件列表页自己的 fileListBusiness（里面 _folderID 才可能是有值的那个）
+        id fl2 = CodexObjIvar(fvc, @"fileListBusiness");
+        if (!fl2) { @try { fl2 = [fvc valueForKey:@"fileListBusiness"]; } @catch (NSException *e) {} }
+        if (fl2 && ![arr containsObject:fl2]) [arr addObject:fl2];
+    }
     return arr;
 }
 
@@ -400,7 +407,7 @@ static NSString *CodexPlayerDiag(void) {
     NSMutableString *s = [NSMutableString string];
     [s appendFormat:@"gPlayerVC=%@ seenPlayer=%@ lastVC=%@\n", gPlayerVC ? NSStringFromClass([gPlayerVC class]) : @"nil", gSeenPlayerClass ?: @"(未匹配播放页)", gSeenAnyVC ?: @"?"];
     if (gPlayerDump.length) {
-        NSString *d = gPlayerDump.length > 4600 ? [gPlayerDump substringToIndex:4600] : gPlayerDump;
+        NSString *d = gPlayerDump.length > 6500 ? [gPlayerDump substringToIndex:6500] : gPlayerDump;
         [s appendFormat:@"dump:\n%@\n", d];
     } else {
         for (id o in CodexPlayerObjects()) CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], s);
