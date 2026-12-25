@@ -38,6 +38,12 @@ static NSString *CodexAbbrev(NSString *s, NSUInteger n) {
     return [[t substringToIndex:n] stringByAppendingString:@"…"];
 }
 
+static NSString *CodexTailAbbrev(NSString *s, NSUInteger n) {
+    if (!s) return @"(null)";
+    if (s.length <= n) return s;
+    return [@"…" stringByAppendingString:[s substringFromIndex:s.length - n]];
+}
+
 #pragma mark - v15: 115 小文件上传（把字幕直接传进当前网盘文件夹）
 
 static const uint8_t kUpAesKey[16] = {0xfb,0x1a,0x19,0xd6,0x52,0xf5,0xaa,0xf7,0xbc,0x65,0x1d,0x0f,0x69,0xbf,0x42,0x2f};
@@ -226,13 +232,45 @@ static NSString *CodexCookieUID(void) {
     if (m && m.numberOfRanges > 1) return [ck substringWithRange:[m rangeAtIndex:1]];
     return @"";
 }
+static id CodexFindPlayerService(void) {
+    @try {
+        NSMutableArray *stack = [NSMutableArray array];
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            if (w == gOverlayWindow) continue;
+            if (w.rootViewController) [stack addObject:w.rootViewController];
+        }
+        NSMutableSet *seen = [NSMutableSet set];
+        while (stack.count) {
+            UIViewController *vc = [stack lastObject];
+            [stack removeLastObject];
+            NSValue *k = [NSValue valueWithPointer:(__bridge void *)vc];
+            if ([seen containsObject:k]) continue;
+            [seen addObject:k];
+            NSString *cn = NSStringFromClass([vc class]);
+            if ([cn containsString:@"VideoPlayer"] || [cn containsString:@"VideoPlaying"]) {
+                id ps = nil;
+                @try { ps = [vc valueForKey:@"playerService"]; } @catch (NSException *e) {}
+                if (!ps) ps = CodexObjIvar(vc, @"playerService");
+                if (ps) return ps;
+            }
+            if (vc.presentedViewController) [stack addObject:vc.presentedViewController];
+            for (UIViewController *c in vc.childViewControllers) [stack addObject:c];
+            if ([vc isKindOfClass:UINavigationController.class]) for (UIViewController *c in ((UINavigationController *)vc).viewControllers) [stack addObject:c];
+            if ([vc isKindOfClass:UITabBarController.class]) for (UIViewController *c in ((UITabBarController *)vc).viewControllers) [stack addObject:c];
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
 static NSDictionary *CodexCurrentVideoMeta(void) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     @try {
-        UIViewController *vc = gPlayerVC;
-        if (!vc) return out;
-        id ps = nil;
-        @try { ps = [vc valueForKey:@"playerService"]; } @catch (NSException *e) {}
+        id ps = CodexFindPlayerService();
+        if (!ps) {
+            UIViewController *vc = gPlayerVC;
+            if (!vc) return out;
+            @try { ps = [vc valueForKey:@"playerService"]; } @catch (NSException *e) {}
+            if (!ps) ps = CodexObjIvar(vc, @"playerService");
+        }
         if (!ps) return out;
         @try {
             id fn = [ps valueForKey:@"fileName"];
@@ -285,9 +323,10 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
         id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSDictionary *root = [jo isKindOfClass:NSDictionary.class] ? jo : @{};
         NSDictionary *dat = [root[@"data"] isKindOfClass:NSDictionary.class] ? root[@"data"] : @{};
-        id uidRaw = root[@"user_id"] ?: root[@"userid"] ?: dat[@"user_id"] ?: dat[@"userid"] ?: dat[@"uid"];
+        NSDictionary *cu = [root[@"curr_user"] isKindOfClass:NSDictionary.class] ? root[@"curr_user"] : @{};
+        id uidRaw = root[@"user_id"] ?: root[@"userid"] ?: dat[@"user_id"] ?: dat[@"userid"] ?: dat[@"uid"] ?: cu[@"user_id"] ?: cu[@"userid"];
         NSString *uid = [uidRaw isKindOfClass:NSString.class] ? (NSString *)uidRaw : ([uidRaw isKindOfClass:NSNumber.class] ? [(NSNumber *)uidRaw stringValue] : nil);
-        id ukeyRaw = root[@"userkey"] ?: root[@"user_key"] ?: dat[@"userkey"] ?: dat[@"user_key"];
+        id ukeyRaw = root[@"userkey"] ?: root[@"user_key"] ?: dat[@"userkey"] ?: dat[@"user_key"] ?: cu[@"userkey"] ?: cu[@"user_key"];
         NSString *ukey = [ukeyRaw isKindOfClass:NSString.class] ? (NSString *)ukeyRaw : nil;
         if (!uid.length) uid = CodexCookieUID();
         CodexSubSaveLog([NSString stringWithFormat:@"[uploadinfo] HTTP %ld uid=%@ ukey=%@ resp=%@\n",
@@ -762,9 +801,10 @@ static NSString *CodexCurrentCid(NSMutableString *why) {
 static void CodexDetectOnPlayer(UIViewController *vc) {
     @try {
         gSeenPlayerClass = NSStringFromClass([vc class]);
+        UIViewController *oldPVC = gPlayerVC;
         gPlayerVC = vc;
         NSArray *objs = CodexPlayerObjects();       // vc + playerService + movieItem + fileListBusiness
-        if (objs.count <= 1) return;                // 只有 vc 自己（如 VideoPlayingViewController 子页面），不做覆盖
+        if (objs.count <= 1) { gPlayerVC = oldPVC; return; }   // 只有 vc 自己（如 VideoPlayingViewController 子页面），不覆盖真正的播放器
         BOOL same = (gPlayerDump.length > 0 && gDetectedCid.length > 0 && [gPlayerDump hasPrefix:[NSString stringWithFormat:@"vc=%@", gSeenPlayerClass]]);
         if (same) return;
         gDetectedCid = nil; gCidWhy = nil; gPlayerDump = nil;
@@ -1100,7 +1140,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
         NSString *d2 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_vcs.txt"] encoding:NSUTF8StringEncoding error:nil];
         if (d2.length) [s appendFormat:@"[vcs]\n%@\n", CodexAbbrev(d2, 400)];
         NSString *d3 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_subsave.txt"] encoding:NSUTF8StringEncoding error:nil];
-        if (d3.length) [s appendFormat:@"[subsave]\n%@\n", CodexAbbrev(d3, 700)];
+        if (d3.length) [s appendFormat:@"[subsave]\n%@\n", CodexTailAbbrev([d3 stringByReplacingOccurrencesOfString:@"\n" withString:@" | "], 2600)];
         NSString *d4 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_subtitle_shape.txt"] encoding:NSUTF8StringEncoding error:nil];
         if (d4.length) [s appendFormat:@"[subshape]\n%@\n", CodexAbbrev(d4, 3000)];
     } @catch (NSException *e) {}
