@@ -604,6 +604,18 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
 }
 @end
 
+// 关键：UIView.hitTest 在子视图都返回 nil 时会把“窗口自身”当命中的视图返回，导致透明窗口吃掉所有点击。
+// 必须让 overlay 窗口在没点到按钮时返回 nil，触摸才会继续派发给下层（App 本体）窗口。
+@interface CodexOverlayWindow : UIWindow
+@end
+@implementation CodexOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if (v == nil || v == self || v == self.rootViewController.view) return nil;
+    return v;
+}
+@end
+
 @interface CodexOverlayVC : UIViewController
 @end
 @implementation CodexOverlayVC
@@ -684,7 +696,7 @@ static void CodexEnsureOverlayInner(void) {
 
     UIWindow *ov = gOverlayWindow;
     if (!ov) {
-        ov = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        ov = [[CodexOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
         ov.windowLevel = UIWindowLevelAlert - 1;
         ov.backgroundColor = UIColor.clearColor;
         ov.rootViewController = [CodexOverlayVC new];
