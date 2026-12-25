@@ -337,8 +337,9 @@ static NSDictionary *CodexCurrentVideoMeta(void) {
 }
 
 // v17：取不到内层 MovieItem.pickcode 时，直接用 115 文件列表接口按文件名在 cid 目录里查 pc（pickcode）
-static void CodexFindPickcodeInFolder(NSString *cid, NSString *fileName, void (^done)(NSString *pick)) {
-    if (!cid.length || !fileName.length) { if (done) done(@""); return; }
+// v19：同时返回 fid（数字文件 id，字幕关联 add_caption_map 需要），并返回是否找到
+static void CodexFindFileInFolder(NSString *cid, NSString *fileName, void (^done)(NSString *pick, NSString *fid)) {
+    if (!cid.length || !fileName.length) { if (done) done(@"", @""); return; }
     NSString *url = [NSString stringWithFormat:@"https://webapi.115.com/files?aid=1&cid=%@&o=file_name&asc=1&show_dir=0&limit=100&offset=0&format=json", CodexEnc(cid)];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
     req.timeoutInterval = 20;
@@ -351,7 +352,7 @@ static void CodexFindPickcodeInFolder(NSString *cid, NSString *fileName, void (^
         id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSDictionary *root = [jo isKindOfClass:NSDictionary.class] ? jo : @{};
         NSArray *arr = [root[@"data"] isKindOfClass:NSArray.class] ? root[@"data"] : @[];
-        NSString *pick = @"";
+        NSString *pick = @"", *fid = @"";
         for (id it in arr) {
             if (![it isKindOfClass:NSDictionary.class]) continue;
             id fnObj = it[@"file_name"]; if (![fnObj isKindOfClass:NSString.class]) fnObj = it[@"n"];
@@ -359,12 +360,20 @@ static void CodexFindPickcodeInFolder(NSString *cid, NSString *fileName, void (^
             NSString *fnm = (NSString *)fnObj;
             if ([fnm.lowercaseString isEqualToString:fileName.lowercaseString]) {
                 id pc = it[@"pc"] ?: it[@"pickcode"] ?: it[@"pick_code"];
-                if ([pc isKindOfClass:NSString.class] && [pc length]) { pick = (NSString *)pc; break; }
+                if ([pc isKindOfClass:NSString.class]) pick = (NSString *)pc;
+                id fi = it[@"fid"] ?: it[@"file_id"] ?: it[@"fileId"];
+                if ([fi isKindOfClass:NSString.class]) fid = (NSString *)fi;
+                else if ([fi isKindOfClass:NSNumber.class]) fid = [(NSNumber *)fi stringValue];
+                break;
             }
         }
-        CodexSubSaveLog([NSString stringWithFormat:@"[pick lookup] HTTP %ld state=%@ count=%lu found=%@ resp=%@\n", (long)code, root[@"state"] ?: @"-", (unsigned long)arr.count, pick.length ? pick : @"-", CodexAbbrev(data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"", 260)]);
-        dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(pick); });
+        CodexSubSaveLog([NSString stringWithFormat:@"[file lookup] HTTP %ld state=%@ count=%lu target=%@ pick=%@ fid=%@\n", (long)code, root[@"state"] ?: @"-", (unsigned long)arr.count, CodexAbbrev(fileName, 90), pick.length ? pick : @"-", fid.length ? fid : @"-"]);
+        dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(pick, fid); });
     }] resume];
+}
+// 兼容旧调用
+static void CodexFindPickcodeInFolder(NSString *cid, NSString *fileName, void (^done)(NSString *pick)) {
+    CodexFindFileInFolder(cid, fileName, ^(NSString *pick, NSString *fid) { if (done) done(pick); });
 }
 
 // v18 关键修复：真机实测 115 的 initupload 只要带上登录 Cookie（UID 等）就会返回 402 拒绝，
@@ -1554,7 +1563,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     NSString *vbase = vfn.length ? CodexStripExt(vfn) : CodexStripExt(fn);
     if (!vbase.length) vbase = CodexStripExt(fn);
     NSString *cloudName = [vbase stringByAppendingPathExtension:ext] ?: fn;
-    CodexSubSaveLog([NSString stringWithFormat:@"[%s] v18 upload start cid=%@ local=%@ cloud=%@ videoPick=%@ vfn=%@ size=%lu meta=%@\n",
+    CodexSubSaveLog([NSString stringWithFormat:@"[%s] v19 upload start cid=%@ local=%@ cloud=%@ videoPick=%@ vfn=%@ size=%lu meta=%@\n",
                      __TIME__, cid, fn, cloudName, vpick.length ? vpick : @"-", vfn.length ? vfn : @"-", (unsigned long)data.length, meta]);
     self.status.text = [NSString stringWithFormat:@"正在把 %@ 上传到网盘当前目录…", cloudName];
     Codex115Uploader *up = [Codex115Uploader new];
@@ -1579,7 +1588,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
             }
             if (vfn.length) {
                 // 用文件列表接口按文件名反查视频 pickcode
-                CodexFindPickcodeInFolder(cid, vfn, ^(NSString *pick) {
+                CodexFindFileInFolder(cid, vfn, ^(NSString *pick, NSString *vfid) {
                     if (pick.length) [ws bindSubtitleToVideo:pick cloudName:cloudName];
                     else ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘当前目录（未取到视频 pickcode，退出重进视频后在字幕列表里选择即可）", cloudName];
                 });
@@ -1587,8 +1596,19 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
             }
             ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘当前目录（未取到视频 pickcode，退出重进视频后在字幕列表里选择即可）", cloudName];
         };
-        if (up.uploadedFileID.length) [ws addCaptionMapFile:up.uploadedFileID then:afterAssoc];
-        else afterAssoc();
+        void (^associateWithFid)(NSString *) = ^(NSString *fid) {
+            if (fid.length) [ws addCaptionMapFile:fid then:afterAssoc];
+            else afterAssoc();
+        };
+        if (up.uploadedFileID.length) {
+            associateWithFid(up.uploadedFileID);
+        } else {
+            // v19：秒传(status=2)或 OSS 回调没给 file_id 时，从当前目录文件列表里按字幕文件名查 fid，再调 add_caption_map
+            CodexFindFileInFolder(cid, cloudName, ^(NSString *spick, NSString *sfid) {
+                CodexSubSaveLog([NSString stringWithFormat:@"[sub fid lookup] cloud=%@ pick=%@ fid=%@\n", cloudName, spick.length ? spick : @"-", sfid.length ? sfid : @"-"]);
+                associateWithFid(sfid);
+            });
+        }
     };
     [up start];
 }
@@ -1610,12 +1630,16 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSString *txt = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
         NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)resp statusCode] : -1;
-        CodexSubSaveLog([NSString stringWithFormat:@"[add_caption_map] HTTP %ld fileId=%@ resp=%@\n", (long)code, fileId, CodexAbbrev(txt, 300)]);
+        CodexSubSaveLog([NSString stringWithFormat:@"[add_caption_map] HTTP %ld fileId=%@ resp=%@\n", (long)code, fileId, CodexAbbrev(txt, 600)]);
         dispatch_async(dispatch_get_main_queue(), ^{ if (then) then(); });
     }] resume];
 }
 
 - (void)bindSubtitleToVideo:(NSString *)vpick cloudName:(NSString *)cloudName {
+    [self bindSubtitleToVideo:vpick cloudName:cloudName attempt:0];
+}
+
+- (void)bindSubtitleToVideo:(NSString *)vpick cloudName:(NSString *)cloudName attempt:(NSInteger)attempt {
     if (!vpick.length) {
         self.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘当前目录（未取到视频 pickcode，重新打开视频在字幕列表里选择即可）", cloudName];
         return;
@@ -1635,7 +1659,10 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
         id jo = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSDictionary *root = [jo isKindOfClass:NSDictionary.class] ? jo : @{};
         NSDictionary *d = [root[@"data"] isKindOfClass:NSDictionary.class] ? root[@"data"] : @{};
-        NSArray *list = [d[@"list"] isKindOfClass:NSArray.class] ? d[@"list"] : @[];
+        NSMutableArray *merged = [NSMutableArray array];
+        if ([d[@"list"] isKindOfClass:NSArray.class]) [merged addObjectsFromArray:d[@"list"]];
+        if ([d[@"autoload"] isKindOfClass:NSArray.class]) [merged addObjectsFromArray:d[@"autoload"]];
+        NSArray *list = merged;
         NSString *sid = nil, *title = nil;
         NSString *baseName = CodexStripExt(cloudName).lowercaseString;
         for (id it in list) {
@@ -1671,6 +1698,13 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!sid.length) {
+                // v19：add_caption_map 之后服务端可能有短暂延迟，重试几次再放弃
+                if (attempt < 3) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [ws bindSubtitleToVideo:vpick cloudName:cloudName attempt:attempt + 1];
+                    });
+                    return;
+                }
                 ws.status.text = [NSString stringWithFormat:@"已上传 %@ 到网盘目录，但字幕列表暂未出现（可退出重进视频再看字幕列表）", cloudName];
                 return;
             }
