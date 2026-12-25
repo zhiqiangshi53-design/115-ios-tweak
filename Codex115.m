@@ -84,7 +84,8 @@ static void CodexDumpObj(id obj, NSString *tag, NSMutableString *out) {
     } @catch (NSException *e) {}
     // 只用 KVC 安全读候选字段
     NSArray *keys = @[@"fileName", @"filename", @"name", @"cid", @"currentCID", @"catalogID", @"dirID", @"parentID", @"pid",
-                      @"fileID", @"fileId", @"pickCode", @"pickcode", @"fileSize", @"sha1", @"title"];
+                      @"fileID", @"fileId", @"pickCode", @"pickcode", @"fileSize", @"sha1", @"title",
+                      @"folderID", @"folderId", @"areaID", @"toFolder", @"play_from", @"selectedFileId", @"lableId"];
     for (NSString *k in keys) {
         @try {
             id v = [obj valueForKey:k];
@@ -94,17 +95,6 @@ static void CodexDumpObj(id obj, NSString *tag, NSMutableString *out) {
             }
         } @catch (NSException *e) {}
     }
-}
-
-static NSString *CodexDigits(id v) {
-    NSString *s = nil;
-    if ([v isKindOfClass:NSString.class]) s = (NSString *)v;
-    else if ([v isKindOfClass:NSNumber.class]) s = [(NSNumber *)v stringValue];
-    if (s.length < 5) return nil;
-    NSCharacterSet *nonDigits = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
-    if ([s rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return nil;
-    if ([s longLongValue] <= 0) return nil;
-    return s;
 }
 
 static NSArray *CodexPlayerObjects(void) {
@@ -118,13 +108,33 @@ static NSArray *CodexPlayerObjects(void) {
         [arr addObject:ps];
         @try { id mi = [ps valueForKey:@"movieItem"]; if (mi) [arr addObject:mi]; } @catch (NSException *e) {}
     }
-    @try { id fl = [vc valueForKey:@"fileListBusiness"]; if (fl) [arr addObject:fl]; } @catch (NSException *e) {}
+    id fl = nil;
+    @try { fl = [vc valueForKey:@"fileListBusiness"]; } @catch (NSException *e) {}
+    if (fl) {
+        [arr addObject:fl];
+        // 当前目录模型很可能挂在 fileListBusiness.parentFolderModel / shareFolderModel 上
+        for (NSString *k in @[@"parentFolderModel", @"shareFolderModel", @"moveFileModel", @"hiddenFileModel"]) {
+            @try { id m = [fl valueForKey:k]; if (m) [arr addObject:m]; } @catch (NSException *e) {}
+        }
+    }
     return arr;
 }
 
 static NSArray<NSString *> *CodexCidKeys(void) {
-    return @[@"cid", @"currentCID", @"currentCid", @"catalogID", @"catalogId", @"dirID", @"dirId", @"dir_id",
-             @"parentID", @"parentId", @"parent_id", @"pid", @"wp_path_id", @"folderID", @"folderId"];
+    return @[@"folderID", @"folderId", @"folder_id", @"cid", @"currentCID", @"currentCid", @"catalogID", @"catalogId",
+             @"dirID", @"dirId", @"dir_id", @"parentID", @"parentId", @"parent_id", @"pid", @"wp_path_id", @"toFolder",
+             @"fileID", @"fileId", @"id", @"areaID"];
+}
+
+static NSString *CodexDigits(id v) {
+    NSString *s = nil;
+    if ([v isKindOfClass:NSString.class]) s = (NSString *)v;
+    else if ([v isKindOfClass:NSNumber.class]) s = [(NSNumber *)v stringValue];
+    if (s.length < 5) return nil;
+    NSCharacterSet *nonDigits = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
+    if ([s rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return nil;
+    if ([s longLongValue] <= 0) return nil;
+    return s;
 }
 
 static NSString *CodexFindCidIn(id obj, NSMutableString *why) {
@@ -134,6 +144,23 @@ static NSString *CodexFindCidIn(id obj, NSMutableString *why) {
             id v = [obj valueForKey:k];
             NSString *d = CodexDigits(v);
             if (d) { [why appendFormat:@" %@.%@=%@", NSStringFromClass([obj class]), k, d]; return d; }
+        } @catch (NSException *e) {}
+    }
+    // KVC 不认的 Swift 属性：直接用 getter（只调返回对象类型的）
+    for (NSString *k in CodexCidKeys()) {
+        SEL sel = NSSelectorFromString(k);
+        if (![obj respondsToSelector:sel]) continue;
+        Method mm = class_getInstanceMethod([obj class], sel);
+        if (!mm) continue;
+        char *rt = method_copyReturnType(mm);
+        BOOL isObj = (rt && rt[0] == '@');
+        if (rt) free(rt);
+        if (!isObj) continue;
+        @try {
+            IMP imp = [obj methodForSelector:sel];
+            id v = ((id (*)(id, SEL))imp)(obj, sel);
+            NSString *d = CodexDigits(v);
+            if (d) { [why appendFormat:@" %@.getter.%@=%@", NSStringFromClass([obj class]), k, d]; return d; }
         } @catch (NSException *e) {}
     }
     return nil;
@@ -191,7 +218,7 @@ static NSString *CodexPlayerDiag(void) {
     NSMutableString *s = [NSMutableString string];
     [s appendFormat:@"gPlayerVC=%@ seenPlayer=%@ lastVC=%@\n", gPlayerVC ? NSStringFromClass([gPlayerVC class]) : @"nil", gSeenPlayerClass ?: @"(未匹配播放页)", gSeenAnyVC ?: @"?"];
     if (gPlayerDump.length) {
-        NSString *d = gPlayerDump.length > 1500 ? [gPlayerDump substringToIndex:1500] : gPlayerDump;
+        NSString *d = gPlayerDump.length > 2400 ? [gPlayerDump substringToIndex:2400] : gPlayerDump;
         [s appendFormat:@"dump:\n%@\n", d];
     } else {
         for (id o in CodexPlayerObjects()) CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], s);
