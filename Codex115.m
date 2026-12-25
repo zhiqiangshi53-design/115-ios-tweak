@@ -99,6 +99,61 @@ static void CodexDumpObj(id obj, NSString *tag, NSMutableString *out) {
             }
         } @catch (NSException *e) {}
     }
+    // 直接读 App 自有类的关键值类型/对象成员（Swift 属性不走 KVC，v10 真机确认 FileListBusiness 有 _folderID/_areaID/_toFolder 等）
+    for (NSString *ivn in @[@"_folderID", @"_areaID", @"_toFolder", @"_selectedFileId", @"_fileID", @"_cid", @"_parentFolderModel", @"_shareFolderModel"]) {
+        Ivar iv = class_getInstanceVariable([obj class], ivn.UTF8String);
+        if (!iv) continue;
+        @try {
+            NSString *v = CodexIvarValue(obj, iv);
+            if (v.length) [out appendFormat:@"  ivar %@=%@\n", ivn, CodexAbbrev(v, 90)];
+        } @catch (NSException *e) {}
+    }
+}
+
+static NSString *CodexDigits(id v);
+
+static id CodexObjIvar(id obj, NSString *name) {
+    if (!obj) return nil;
+    Ivar iv = class_getInstanceVariable([obj class], name.UTF8String);
+    if (!iv) return nil;
+    const char *tp = ivar_getTypeEncoding(iv);
+    if (!tp || tp[0] != '@') return nil;
+    @try { return object_getIvar(obj, iv); } @catch (NSException *e) { return nil; }
+}
+
+// 直接从成员变量名读 cid（例如 FileListBusiness._folderID 在 Swift 里不是 @objc 属性，KVC 不认）
+static NSString *CodexFindCidInIvars(id obj, NSMutableString *why) {
+    if (!obj) return nil;
+    // 注意：这里故意不含 fileID / id（MovieItem.fileID 是视频文件本身的 id，不是目录 id）
+    NSArray<NSString *> *keys = @[@"folderID", @"folderId", @"folder_id", @"cid", @"currentCID", @"currentCid", @"catalogID", @"catalogId",
+                                  @"dirID", @"dirId", @"dir_id", @"parentID", @"parentId", @"parent_id", @"pid", @"wp_path_id", @"toFolder", @"areaID", @"fid"];
+    for (NSString *k in keys) {
+        for (NSString *ivn in @[[@"_" stringByAppendingString:k], k]) {
+            Ivar iv = class_getInstanceVariable([obj class], ivn.UTF8String);
+            if (!iv) continue;
+            @try {
+                NSString *v = CodexIvarValue(obj, iv);
+                NSString *d = CodexDigits(v);
+                if (d) { [why appendFormat:@" %@.ivar.%@=%@", NSStringFromClass([obj class]), ivn, d]; return d; }
+            } @catch (NSException *e) {}
+        }
+    }
+    // 再往目录模型里看一层（parentFolderModel / shareFolderModel 里可能有 id/cid/folderID）
+    for (NSString *mn in @[@"_parentFolderModel", @"_shareFolderModel", @"_moveFileModel", @"_hiddenFileModel"]) {
+        id m = CodexObjIvar(obj, mn);
+        if (!m) continue;
+        for (NSString *k in keys) {
+            for (NSString *ivn in @[[@"_" stringByAppendingString:k], k]) {
+                Ivar iv = class_getInstanceVariable([m class], ivn.UTF8String);
+                if (!iv) continue;
+                @try {
+                    NSString *d = CodexDigits(CodexIvarValue(m, iv));
+                    if (d) { [why appendFormat:@" %@.%@.%@=%@", NSStringFromClass([obj class]), mn, ivn, d]; return d; }
+                } @catch (NSException *e) {}
+            }
+        }
+    }
+    return nil;
 }
 
 static NSArray *CodexPlayerObjects(void) {
@@ -116,9 +171,12 @@ static NSArray *CodexPlayerObjects(void) {
     @try { fl = [vc valueForKey:@"fileListBusiness"]; } @catch (NSException *e) {}
     if (fl) {
         [arr addObject:fl];
-        // 当前目录模型很可能挂在 fileListBusiness.parentFolderModel / shareFolderModel 上
+        // 当前目录模型挂在 fileListBusiness._parentFolderModel / _shareFolderModel 上（Swift 属性，KVC 可能取不到，改读 ivar）
         for (NSString *k in @[@"parentFolderModel", @"shareFolderModel", @"moveFileModel", @"hiddenFileModel"]) {
-            @try { id m = [fl valueForKey:k]; if (m) [arr addObject:m]; } @catch (NSException *e) {}
+            id m = nil;
+            @try { m = [fl valueForKey:k]; } @catch (NSException *e) {}
+            if (!m) m = CodexObjIvar(fl, [@"_" stringByAppendingString:k]);
+            if (m && ![arr containsObject:m]) [arr addObject:m];
         }
     }
     return arr;
@@ -167,7 +225,7 @@ static NSString *CodexFindCidIn(id obj, NSMutableString *why) {
             if (d) { [why appendFormat:@" %@.getter.%@=%@", NSStringFromClass([obj class]), k, d]; return d; }
         } @catch (NSException *e) {}
     }
-    return nil;
+    return CodexFindCidInIvars(obj, why);
 }
 
 static NSString *gDetectedCid = nil;
@@ -222,7 +280,7 @@ static NSString *CodexPlayerDiag(void) {
     NSMutableString *s = [NSMutableString string];
     [s appendFormat:@"gPlayerVC=%@ seenPlayer=%@ lastVC=%@\n", gPlayerVC ? NSStringFromClass([gPlayerVC class]) : @"nil", gSeenPlayerClass ?: @"(未匹配播放页)", gSeenAnyVC ?: @"?"];
     if (gPlayerDump.length) {
-        NSString *d = gPlayerDump.length > 2400 ? [gPlayerDump substringToIndex:2400] : gPlayerDump;
+        NSString *d = gPlayerDump.length > 3500 ? [gPlayerDump substringToIndex:3500] : gPlayerDump;
         [s appendFormat:@"dump:\n%@\n", d];
     } else {
         for (id o in CodexPlayerObjects()) CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], s);
@@ -319,7 +377,10 @@ static void CodexSwz(Class cls, SEL orig, SEL alt) {
     [super viewDidLoad];
     self.title = @"云下载（自动分批）";
     self.view.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"诊断" style:UIBarButtonItemStylePlain target:self action:@selector(onDiag)];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain target:self action:@selector(onCopyLog)],
+        [[UIBarButtonItem alloc] initWithTitle:@"诊断" style:UIBarButtonItemStylePlain target:self action:@selector(onDiag)]
+    ];
 
     UIButton *paste = [UIButton buttonWithType:UIButtonTypeSystem];
     [paste setTitle:@"粘贴剪贴板" forState:UIControlStateNormal];
@@ -503,6 +564,13 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     nextBatch();
 }
 
+- (void)onCopyLog {
+    NSString *t = self.logView.text.length ? self.logView.text : @"";
+    if (!t.length) { CodexToast(self.view, @"还没有内容，先点「诊断」"); return; }
+    UIPasteboard.generalPasteboard.string = t;
+    CodexToast(self.view, @"已复制到剪贴板，可直接粘贴发送");
+}
+
 - (void)onDiag {
     NSMutableString *s = [NSMutableString string];
     NSString *ck = CodexCookies115();
@@ -519,7 +587,8 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     void (^finish)(void) = ^{
         if (--pending == 0) dispatch_async(dispatch_get_main_queue(), ^{
             self.logView.text = s;
-            self.status.text = @"诊断完成";
+            UIPasteboard.generalPasteboard.string = s;   // 自动拷进剪贴板，不用再手动选字
+            self.status.text = @"诊断完成（已自动复制到剪贴板，直接粘贴发送即可）";
         });
     };
     NSURLRequest *r1 = [NSURLRequest requestWithURL:[NSURL URLWithString:kSpace]];
@@ -968,6 +1037,8 @@ static int gCodexTicks = 0;
 }
 - (void)tapped:(UIButton *)sender {
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[CodexHomeVC new]];
+    nav.modalPresentationStyle = UIModalPresentationOverFullScreen; // 保留悬浮层自己的视图，橙色球一直在
+    nav.modalPresentationCapturesStatusBarAppearance = NO;
     // 优先：由悬浮层自己的 rootVC 弹出（悬浮层层级最高，播放页/全屏页上也能正常弹）
     UIViewController *ovc = gOverlayVC;
     if (ovc && ovc.view.window) {
@@ -1028,6 +1099,10 @@ static void CodexEnsureOverlayInner(void) {
         if (w == gOverlayWindow) continue;
         if (w.hidden || w.alpha < 0.01) continue;
         if (!(w.bounds.size.width > 0 && w.bounds.size.height > 0)) continue;
+        // v11：跳过系统键盘/输入相关窗口。否则一打字键盘窗口成了“最高窗口”，悬浮层会跟着它换场景/抬层级而消失
+        NSString *wcn = NSStringFromClass(w.class);
+        if ([wcn containsString:@"Keyboard"] || [wcn containsString:@"TextEffects"] || [wcn containsString:@"InputWindow"]
+            || [wcn containsString:@"StatusBar"] || [wcn containsString:@"Privacy"]) continue;
         if (!host || w.windowLevel > topLevel) { host = w; topLevel = w.windowLevel; }
     }
     if (!host) { CodexDiag([NSString stringWithFormat:@"nohost win=%@", wsdesc]); return; }
@@ -1045,7 +1120,8 @@ static void CodexEnsureOverlayInner(void) {
     CGFloat wantLevel = MAX(UIWindowLevelAlert - 1, topLevel + 1);
     if (ov.windowLevel != wantLevel) ov.windowLevel = wantLevel;
     if (@available(iOS 13.0, *)) {
-        if (host.windowScene && ov.windowScene != host.windowScene) ov.windowScene = host.windowScene;
+        // 只在宿主窗口属于“前台活跃场景”时才跟随，避免被挪到别的场景里看不见
+        if (host.windowScene && host.windowScene.activationState == UISceneActivationStateForegroundActive && ov.windowScene != host.windowScene) ov.windowScene = host.windowScene;
     }
     if (ov.hidden) ov.hidden = NO;
 
@@ -1086,6 +1162,9 @@ static void CodexEnsureOverlayInner(void) {
     f.size = CGSizeMake(58, 58);
     if (f.origin.x <= 0 || f.origin.x > sw) f.origin.x = sw - 58 - 6;
     if (f.origin.y <= 0 || f.origin.y > sh - 60) f.origin.y = 140;
+    if (fab.superview != container) [container addSubview:fab]; // 被挤出窗口（如弹了全屏页/键盘）就重新挂回去
+    if (fab.hidden) fab.hidden = NO;
+    if (fab.alpha < 0.9) fab.alpha = 1.0;
     fab.frame = f;
     [container bringSubviewToFront:fab];
     gCodexOk = YES;
