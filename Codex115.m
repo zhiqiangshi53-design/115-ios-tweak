@@ -64,26 +64,35 @@ static NSString *CodexIvarValue(id obj, Ivar iv) {
 static void CodexDumpObj(id obj, NSString *tag, NSMutableString *out) {
     if (!obj) { [out appendFormat:@"%@=nil\n", tag]; return; }
     [out appendFormat:@"%@:%@\n", tag, NSStringFromClass([obj class])];
-    Class c = [obj class];
-    int depth = 0;
-    while (c && c != NSObject.class && depth < 4) {
-        unsigned int n = 0;
-        Ivar *ivs = class_copyIvarList(c, &n);
-        for (unsigned i = 0; i < n; i++) {
-            Ivar iv = ivs[i];
-            const char *nm = ivar_getName(iv);
-            if (!nm) continue;
-            NSString *name = [NSString stringWithUTF8String:nm];
-            @try {
-                NSString *val = CodexIvarValue(obj, iv);
-                if (val.length && ![val isEqualToString:@"nil"] && ![val isEqualToString:@"0"] && ![val isEqualToString:@"(null)"]) {
-                    [out appendFormat:@"  %@=%@\n", name, CodexAbbrev(val, 100)];
-                }
-            } @catch (NSException *e) {}
+    @try {
+        // 只列成员变量名（不读值——Swift 对象的成员变量直接用 runtime 读可能崩）
+        NSMutableArray *names = [NSMutableArray array];
+        Class c = [obj class];
+        int depth = 0;
+        while (c && c != NSObject.class && depth < 4) {
+            unsigned int n = 0;
+            Ivar *ivs = class_copyIvarList(c, &n);
+            for (unsigned i = 0; i < n; i++) {
+                const char *nm = ivar_getName(ivs[i]);
+                if (nm) [names addObject:[NSString stringWithUTF8String:nm]];
+            }
+            if (ivs) free(ivs);
+            c = class_getSuperclass(c);
+            depth++;
         }
-        if (ivs) free(ivs);
-        c = class_getSuperclass(c);
-        depth++;
+        [out appendFormat:@"  ivars: %@\n", [names componentsJoinedByString:@","]];
+    } @catch (NSException *e) {}
+    // 只用 KVC 安全读候选字段
+    NSArray *keys = @[@"fileName", @"filename", @"name", @"cid", @"currentCID", @"catalogID", @"dirID", @"parentID", @"pid",
+                      @"fileID", @"fileId", @"pickCode", @"pickcode", @"fileSize", @"sha1", @"title"];
+    for (NSString *k in keys) {
+        @try {
+            id v = [obj valueForKey:k];
+            if ([v isKindOfClass:NSString.class] || [v isKindOfClass:NSNumber.class]) {
+                NSString *s = [v isKindOfClass:NSString.class] ? (NSString *)v : [(NSNumber *)v stringValue];
+                if (s.length) [out appendFormat:@"  %@=%@\n", k, CodexAbbrev(s, 80)];
+            }
+        } @catch (NSException *e) {}
     }
 }
 
@@ -127,29 +136,6 @@ static NSString *CodexFindCidIn(id obj, NSMutableString *why) {
             if (d) { [why appendFormat:@" %@.%@=%@", NSStringFromClass([obj class]), k, d]; return d; }
         } @catch (NSException *e) {}
     }
-    Class c = [obj class];
-    int depth = 0;
-    while (c && c != NSObject.class && depth < 4) {
-        unsigned int n = 0;
-        Ivar *ivs = class_copyIvarList(c, &n);
-        for (unsigned i = 0; i < n; i++) {
-            Ivar iv = ivs[i];
-            const char *nm = ivar_getName(iv);
-            if (!nm) continue;
-            NSString *name = [NSString stringWithUTF8String:nm].lowercaseString;
-            BOOL looksId = ([name containsString:@"cid"] || [name containsString:@"catalog"] || [name containsString:@"dirid"] || [name containsString:@"dir_id"]
-                            || [name containsString:@"parentid"] || [name containsString:@"parent_id"] || [name hasSuffix:@"pid"]);
-            if (!looksId) continue;
-            @try {
-                id v = object_getIvar(obj, iv);
-                NSString *d = CodexDigits(v);
-                if (d) { [why appendFormat:@" %@.ivar.%@=%@", NSStringFromClass([obj class]), name, d]; return d; }
-            } @catch (NSException *e) {}
-        }
-        if (ivs) free(ivs);
-        c = class_getSuperclass(c);
-        depth++;
-    }
     return nil;
 }
 
@@ -172,17 +158,17 @@ static NSString *CodexCurrentCid(NSMutableString *why) {
 
 // 播放页一出现就调用：当场探测 cid + 抓一份字段转储落盘（不依赖之后 gPlayerVC 还活着）
 static void CodexDetectOnPlayer(UIViewController *vc) {
-    gSeenPlayerClass = NSStringFromClass([vc class]);
-    gPlayerVC = vc;
-    NSArray *objs = CodexPlayerObjects();       // vc + playerService + movieItem + fileListBusiness
-    if (objs.count <= 1) return;                // 只有 vc 自己（如 VideoPlayingViewController 子页面），不做覆盖
-    BOOL same = (gPlayerDump.length > 0 && gDetectedCid.length > 0 && [gPlayerDump hasPrefix:[NSString stringWithFormat:@"vc=%@", gSeenPlayerClass]]);
-    if (same) return;
-    {
+    @try {
+        gSeenPlayerClass = NSStringFromClass([vc class]);
+        gPlayerVC = vc;
+        NSArray *objs = CodexPlayerObjects();       // vc + playerService + movieItem + fileListBusiness
+        if (objs.count <= 1) return;                // 只有 vc 自己（如 VideoPlayingViewController 子页面），不做覆盖
+        BOOL same = (gPlayerDump.length > 0 && gDetectedCid.length > 0 && [gPlayerDump hasPrefix:[NSString stringWithFormat:@"vc=%@", gSeenPlayerClass]]);
+        if (same) return;
         gDetectedCid = nil; gCidWhy = nil; gPlayerDump = nil;
         NSMutableString *why = [NSMutableString string];
         NSString *c = nil;
-        for (id o in CodexPlayerObjects()) {
+        for (id o in objs) {
             c = CodexFindCidIn(o, why);
             if (c) break;
         }
@@ -190,12 +176,14 @@ static void CodexDetectOnPlayer(UIViewController *vc) {
         gCidWhy = [why copy] ?: @"";
         gPlayerDump = [NSMutableString string];
         [gPlayerDump appendFormat:@"vc=%@\n", gSeenPlayerClass];
-        for (id o in CodexPlayerObjects()) {
+        for (id o in objs) {
             CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], gPlayerDump);
         }
         [gPlayerDump appendFormat:@"cid=%@ why=%@\n", c ?: @"(nil)", why];
         NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_player_dump.txt"];
         [gPlayerDump writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } @catch (NSException *e) {
+        CodexDiag([NSString stringWithFormat:@"EXC detect: %@ %@", e.name, e.reason]);
     }
 }
 
@@ -882,15 +870,19 @@ static void CodexTrackVC(NSString *cn) {
 }
 - (void)codex_viewDidAppear:(BOOL)animated {
     [self codex_viewDidAppear:animated]; // calls original
-    NSString *cn = NSStringFromClass([self class]);
-    gSeenAnyVC = cn;
-    CodexTrackVC(cn);
-    // 宽匹配：类名含 Player 的页面都记下来（真实类名可能不是 VideoPlayerViewController）
-    if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]
-        || ([cn containsString:@"Player"] && ([cn containsString:@"Controller"] || [cn containsString:@"ViewController"]))) {
-        CodexDetectOnPlayer(self);
+    @try {
+        NSString *cn = NSStringFromClass([self class]);
+        gSeenAnyVC = cn;
+        CodexTrackVC(cn);
+        // 宽匹配：类名含 Player 的页面都记下来（真实类名可能不是 VideoPlayerViewController）
+        if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]
+            || ([cn containsString:@"Player"] && ([cn containsString:@"Controller"] || [cn containsString:@"ViewController"]))) {
+            CodexDetectOnPlayer(self);
+        }
+        CodexEnsureOverlay();
+    } @catch (NSException *e) {
+        CodexDiag([NSString stringWithFormat:@"EXC appear: %@ %@", e.name, e.reason]);
     }
-    CodexEnsureOverlay();
 }
 @end
 
