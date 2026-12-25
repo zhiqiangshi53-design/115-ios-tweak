@@ -12,6 +12,7 @@ static NSString *const kSpace = @"https://115.com/?ct=offline&ac=space";
 static __weak UIViewController *gPlayerVC = nil;
 static __weak UIWindow *gFabWindow = nil;
 static void CodexDiag(NSString *line);
+static void CodexEnsureOverlay(void);
 
 #pragma mark - helpers
 
@@ -589,6 +590,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]) {
         gPlayerVC = self;
     }
+    CodexEnsureOverlay();
 }
 @end
 
@@ -613,7 +615,10 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
 }
 @end
 
-static __weak UIWindow *gOverlayWindow = nil;
+static UIWindow *gOverlayWindow = nil;   // 必须强引用，否则窗口建完即释放（v2/v3 看不见球的原因）
+static BOOL gCodexOk = NO;
+static BOOL gCodexAlerted = NO;
+static int gCodexTicks = 0;
 
 @interface CodexFabTarget : NSObject
 + (instancetype)shared;
@@ -656,7 +661,9 @@ static void CodexDiag(NSString *line) {
     }
 }
 
-static void CodexEnsureOverlay(void) {
+static void CodexEnsureOverlay(void);
+
+static void CodexEnsureOverlayInner(void) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ CodexEnsureOverlay(); });
         return;
@@ -681,15 +688,21 @@ static void CodexEnsureOverlay(void) {
         ov.windowLevel = UIWindowLevelAlert - 1;
         ov.backgroundColor = UIColor.clearColor;
         ov.rootViewController = [CodexOverlayVC new];
-        ov.hidden = NO;
-        gOverlayWindow = ov;
+        gOverlayWindow = ov;                       // 强引用持有
     }
     if (@available(iOS 13.0, *)) {
         if (host.windowScene && ov.windowScene != host.windowScene) ov.windowScene = host.windowScene;
     }
     if (ov.hidden) ov.hidden = NO;
 
-    UIButton *fab = [ov viewWithTag:0x115FAB];
+    // 若 overlay 窗口没能挂到 windowScene 上（windowScene 仍为空），退一步：把悬浮球直接加进宿主窗口（最顶层）
+    UIView *container = ov;
+    NSString *where = @"overlay";
+    if (@available(iOS 13.0, *)) {
+        if (ov.windowScene == nil) { container = host; where = @"hostwin"; }
+    }
+
+    UIButton *fab = (UIButton *)[container viewWithTag:0x115FAB];
     if (!fab) {
         CGFloat w = 58;
         fab = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -706,24 +719,54 @@ static void CodexEnsureOverlay(void) {
         [fab setTitle:@"115\n增强" forState:UIControlStateNormal];
         [fab setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         [fab addTarget:[CodexFabTarget shared] action:@selector(tapped:) forControlEvents:UIControlEventTouchUpInside];
-        [ov addSubview:fab];
+        [container addSubview:fab];
     }
-    CGFloat sw = ov.bounds.size.width, sh = ov.bounds.size.height;
+    CGFloat sw = container.bounds.size.width, sh = container.bounds.size.height;
     CGRect f = fab.frame;
     f.size = CGSizeMake(58, 58);
     if (f.origin.x <= 0 || f.origin.x > sw) f.origin.x = sw - 58 - 6;
     if (f.origin.y <= 0 || f.origin.y > sh - 60) f.origin.y = 140;
     fab.frame = f;
-    CodexDiag([NSString stringWithFormat:@"ok ovHidden=%d lvl=%.0f scene=%d fab=%@ win=%@", (int)ov.hidden, ov.windowLevel, (int)(ov.windowScene != nil), NSStringFromCGRect(fab.frame), wsdesc]);
+    gCodexOk = YES;
+    CodexDiag([NSString stringWithFormat:@"ok where=%@ ovHidden=%d lvl=%.0f scene=%d fab=%@ win=%@", where, (int)ov.hidden, ov.windowLevel, (int)(ov.windowScene != nil), NSStringFromCGRect(fab.frame), wsdesc]);
+}
+
+static void CodexShowFallbackAlert(void) {
+    if (gCodexAlerted) return;
+    gCodexAlerted = YES;
+    UIApplication *app = UIApplication.sharedApplication;
+    UIViewController *top = nil;
+    for (UIWindow *w in app.windows) {
+        if (w.windowLevel >= UIWindowLevelAlert) continue;
+        if (w.rootViewController) { top = w.rootViewController; break; }
+    }
+    if (!top) return;
+    while (top.presentedViewController) top = top.presentedViewController;
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex115_diag.txt"];
+    NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!txt.length) txt = @"(诊断文件为空)";
+    if (txt.length > 900) txt = [txt substringFromIndex:txt.length - 900];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"115增强 已加载，但悬浮球未出现" message:txt preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"复制诊断" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { UIPasteboard.generalPasteboard.string = txt; }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+    [top presentViewController:ac animated:YES completion:nil];
+}
+
+static void CodexEnsureOverlay(void) {
+    @try { CodexEnsureOverlayInner(); }
+    @catch (NSException *e) { CodexDiag([NSString stringWithFormat:@"EXC ensure: %@ %@", e.name, e.reason]); }
 }
 
 __attribute__((constructor)) static void Codex115Init(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        @try {
         CodexDiag([NSString stringWithFormat:@"ctor uid=%@ home=%@", NSHomeDirectory(), NSBundle.mainBundle.bundleIdentifier]);
         // 1 秒一次的自检：确保悬浮球浮在最上层（独立 overlay 窗口，带 windowScene）
         NSTimer *t = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
             CodexEnsureOverlay();
+            gCodexTicks++;
+            if (!gCodexOk && !gCodexAlerted && gCodexTicks >= 12) CodexShowFallbackAlert();
         }];
         [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
         for (int i = 0; i < 6; i++) {
@@ -734,5 +777,8 @@ __attribute__((constructor)) static void Codex115Init(void) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             CodexEnsureOverlay();
         }];
+        } @catch (NSException *e) {
+            CodexDiag([NSString stringWithFormat:@"EXC ctor: %@ %@", e.name, e.reason]);
+        }
     });
 }
