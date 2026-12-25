@@ -41,21 +41,25 @@ jobs:
           echo "--- compiled obj ---"
           ls -l Codex115.o
           ld64.lld -dylib -arch arm64 -platform_version ios 12.0 15.6 \
+            -syslibroot "$SDK" \
+            -F "$SDK/System/Library/Frameworks" -L "$SDK/usr/lib" \
             -install_name @executable_path/Codex115.dylib \
             -undefined dynamic_lookup \
             -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
-            -o Codex115.dylib Codex115.o || \
-          ld64.lld -dylib -arch arm64 -platform_version ios 12.0 15.6 \
-            -install_name @executable_path/Codex115.dylib \
-            -undefined dynamic_lookup \
+            -lSystem \
             -o Codex115.dylib Codex115.o
           ls -l Codex115.dylib
-          llvm-objdump --macho --private-headers Codex115.dylib | head -80 || true
+          echo "--- dylibs used ---"
+          llvm-objdump --macho --dylibs-used Codex115.dylib
+          echo "--- load commands (dylib/build/id) ---"
+          llvm-objdump --macho --private-headers Codex115.dylib | grep -A4 -E 'LC_LOAD_DYLIB|LC_ID_DYLIB|LC_BUILD_VERSION|LC_LOAD_WEAK' || true
+          echo "--- flags ---"
+          llvm-objdump --macho --private-headers Codex115.dylib | head -12
           shasum -a 256 Codex115.dylib
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Codex115-dylib-linux
+          name: Codex115-dylib-linux-v2
           path: Codex115.dylib
           retention-days: 7
