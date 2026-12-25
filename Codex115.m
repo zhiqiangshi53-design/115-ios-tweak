@@ -63,22 +63,26 @@ static NSString *CodexIvarValue(id obj, Ivar iv) {
 
 static void CodexDumpObj(id obj, NSString *tag, NSMutableString *out) {
     if (!obj) { [out appendFormat:@"%@=nil\n", tag]; return; }
-    [out appendFormat:@"%@:%@\n", tag, NSStringFromClass([obj class])];
+    NSString *cn = NSStringFromClass([obj class]);
+    [out appendFormat:@"%@:%@\n", tag, cn];
     @try {
-        // 只列成员变量名（不读值——Swift 对象的成员变量直接用 runtime 读可能崩）
+        // 只列 App 自己类的成员变量名（跳过 UI*/NS* 基类的几百个 _xxx 私有成员，避免把诊断撑爆）；不读值防崩
         NSMutableArray *names = [NSMutableArray array];
         Class c = [obj class];
-        int depth = 0;
-        while (c && c != NSObject.class && depth < 4) {
-            unsigned int n = 0;
-            Ivar *ivs = class_copyIvarList(c, &n);
-            for (unsigned i = 0; i < n; i++) {
+        while (c && c != NSObject.class) {
+            NSString *n = NSStringFromClass(c);
+            if ([n hasPrefix:@"UI"] || [n hasPrefix:@"NS"] || [n hasPrefix:@"_UI"]) break;
+            unsigned int ivn = 0;
+            Ivar *ivs = class_copyIvarList(c, &ivn);
+            for (unsigned i = 0; i < ivn; i++) {
                 const char *nm = ivar_getName(ivs[i]);
-                if (nm) [names addObject:[NSString stringWithUTF8String:nm]];
+                if (!nm) continue;
+                NSString *s = [NSString stringWithUTF8String:nm];
+                if ([s hasPrefix:@"$__lazy"] ) continue;
+                if (names.count < 70) [names addObject:s];
             }
             if (ivs) free(ivs);
             c = class_getSuperclass(c);
-            depth++;
         }
         [out appendFormat:@"  ivars: %@\n", [names componentsJoinedByString:@","]];
     } @catch (NSException *e) {}
@@ -947,6 +951,7 @@ static void CodexTrackVC(NSString *cn) {
 @end
 
 static UIWindow *gOverlayWindow = nil;   // 必须强引用，否则窗口建完即释放（v2/v3 看不见球的原因）
+static UIViewController *gOverlayVC = nil;
 static BOOL gCodexOk = NO;
 static BOOL gCodexAlerted = NO;
 static int gCodexTicks = 0;
@@ -962,14 +967,27 @@ static int gCodexTicks = 0;
     return s;
 }
 - (void)tapped:(UIButton *)sender {
-    UIViewController *top = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.windowLevel >= UIWindowLevelAlert) continue;
-        if (w.rootViewController) { top = w.rootViewController; break; }
-    }
-    if (!top) return;
-    while (top.presentedViewController) top = top.presentedViewController;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[CodexHomeVC new]];
+    // 优先：由悬浮层自己的 rootVC 弹出（悬浮层层级最高，播放页/全屏页上也能正常弹）
+    UIViewController *ovc = gOverlayVC;
+    if (ovc && ovc.view.window) {
+        UIViewController *top = ovc;
+        while (top.presentedViewController) top = top.presentedViewController;
+        [top presentViewController:nav animated:YES completion:nil];
+        return;
+    }
+    // 兜底：找层级最高的普通窗口
+    UIWindow *best = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w == gOverlayWindow) continue;
+        if (w.hidden || w.alpha < 0.01) continue;
+        if (w.windowLevel >= UIWindowLevelAlert) continue;
+        if (!w.rootViewController) continue;
+        if (!best || w.windowLevel > best.windowLevel) best = w;
+    }
+    if (!best) return;
+    UIViewController *top = best.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
     [top presentViewController:nav animated:YES completion:nil];
 }
 @end
@@ -1020,6 +1038,7 @@ static void CodexEnsureOverlayInner(void) {
         ov.windowLevel = UIWindowLevelAlert - 1;
         ov.backgroundColor = UIColor.clearColor;
         ov.rootViewController = [CodexOverlayVC new];
+        gOverlayVC = ov.rootViewController;
         gOverlayWindow = ov;                       // 强引用持有
     }
     // 永远压在当前最高窗口之上（播放器窗口层级别比 Alert-1 高时，之前球会被盖住）
