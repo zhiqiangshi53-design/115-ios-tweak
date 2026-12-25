@@ -154,11 +154,15 @@ static NSString *CodexFindCidIn(id obj, NSMutableString *why) {
 }
 
 static NSString *gDetectedCid = nil;
+static NSString *gCidWhy = nil;
+static NSString *gSeenPlayerClass = nil;
+static NSString *gSeenAnyVC = nil;
+static NSMutableString *gPlayerDump = nil;
 
 static NSString *CodexCurrentCid(NSMutableString *why) {
     NSString *manual = [[NSUserDefaults standardUserDefaults] stringForKey:@"codex_manual_cid"];
     if (manual.length) { if (why) [why appendString:@" manual"]; return manual; }
-    if (gDetectedCid.length) return gDetectedCid;
+    if (gDetectedCid.length) { if (why && gCidWhy.length) [why appendString:gCidWhy]; return gDetectedCid; }
     for (id o in CodexPlayerObjects()) {
         NSString *d = CodexFindCidIn(o, why);
         if (d) { gDetectedCid = d; return d; }
@@ -166,15 +170,47 @@ static NSString *CodexCurrentCid(NSMutableString *why) {
     return nil;
 }
 
+// 播放页一出现就调用：当场探测 cid + 抓一份字段转储落盘（不依赖之后 gPlayerVC 还活着）
+static void CodexDetectOnPlayer(UIViewController *vc) {
+    gSeenPlayerClass = NSStringFromClass([vc class]);
+    gPlayerVC = vc;
+    NSArray *objs = CodexPlayerObjects();       // vc + playerService + movieItem + fileListBusiness
+    if (objs.count <= 1) return;                // 只有 vc 自己（如 VideoPlayingViewController 子页面），不做覆盖
+    BOOL same = (gPlayerDump.length > 0 && gDetectedCid.length > 0 && [gPlayerDump hasPrefix:[NSString stringWithFormat:@"vc=%@", gSeenPlayerClass]]);
+    if (same) return;
+    {
+        gDetectedCid = nil; gCidWhy = nil; gPlayerDump = nil;
+        NSMutableString *why = [NSMutableString string];
+        NSString *c = nil;
+        for (id o in CodexPlayerObjects()) {
+            c = CodexFindCidIn(o, why);
+            if (c) break;
+        }
+        if (c) gDetectedCid = c;
+        gCidWhy = [why copy] ?: @"";
+        gPlayerDump = [NSMutableString string];
+        [gPlayerDump appendFormat:@"vc=%@\n", gSeenPlayerClass];
+        for (id o in CodexPlayerObjects()) {
+            CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], gPlayerDump);
+        }
+        [gPlayerDump appendFormat:@"cid=%@ why=%@\n", c ?: @"(nil)", why];
+        NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_player_dump.txt"];
+        [gPlayerDump writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+}
+
 static NSString *CodexPlayerDiag(void) {
     NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"gPlayerVC=%@\n", gPlayerVC ? NSStringFromClass([gPlayerVC class]) : @"nil"];
-    for (id o in CodexPlayerObjects()) {
-        CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], s);
+    [s appendFormat:@"gPlayerVC=%@ seenPlayer=%@ lastVC=%@\n", gPlayerVC ? NSStringFromClass([gPlayerVC class]) : @"nil", gSeenPlayerClass ?: @"(未匹配播放页)", gSeenAnyVC ?: @"?"];
+    if (gPlayerDump.length) {
+        NSString *d = gPlayerDump.length > 1500 ? [gPlayerDump substringToIndex:1500] : gPlayerDump;
+        [s appendFormat:@"dump:\n%@\n", d];
+    } else {
+        for (id o in CodexPlayerObjects()) CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], s);
     }
     NSMutableString *why = [NSMutableString string];
     NSString *cid = CodexCurrentCid(why);
-    [s appendFormat:@"CID=%@ why=%@\n", cid ?: @"(未识别)", why];
+    [s appendFormat:@"CID=%@ why=%@\n", cid ?: @"(未识别)", why.length ? why : (gCidWhy ?: @"")];
     return s;
 }
 
@@ -786,6 +822,49 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
 
 #pragma mark - Entry / hooks
 
+static NSMutableArray *gRecentVCs = nil;
+static NSMutableSet *gDumpedCls = nil;
+
+static void CodexDumpClassShape(NSString *cn) {
+    if (!gDumpedCls) gDumpedCls = [NSMutableSet set];
+    if ([gDumpedCls containsObject:cn]) return;
+    BOOL want = ([cn containsString:@"Subtitle"] || [cn containsString:@"Player"] || [cn containsString:@"Pop"]);
+    if (!want) return;
+    [gDumpedCls addObject:cn];
+    Class cls = NSClassFromString(cn);
+    if (!cls) return;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"=== %@\n", cn];
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    for (unsigned i = 0; i < n; i++) [s appendFormat:@"%@ ", NSStringFromSelector(method_getName(ms[i]))];
+    if (ms) free(ms);
+    [s appendString:@"\n--ivars: "];
+    unsigned int vn = 0;
+    Ivar *ivs = class_copyIvarList(cls, &vn);
+    for (unsigned i = 0; i < vn; i++) { const char *nm = ivar_getName(ivs[i]); if (nm) [s appendFormat:@"%s ", nm]; }
+    if (ivs) free(ivs);
+    [s appendString:@"\n"];
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_class_shape.txt"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [s writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } else {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        [fh seekToEndOfFile];
+        [fh writeData:[s dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    }
+}
+
+static void CodexTrackVC(NSString *cn) {
+    if (!gRecentVCs) gRecentVCs = [NSMutableArray array];
+    [gRecentVCs addObject:cn];
+    if (gRecentVCs.count > 24) [gRecentVCs removeObjectAtIndex:0];
+    NSString *txt = [gRecentVCs componentsJoinedByString:@"\n"];
+    NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_vcs.txt"];
+    [txt writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    CodexDumpClassShape(cn);
+}
+
 @interface UIViewController (CodexHook)
 @end
 @implementation UIViewController (CodexHook)
@@ -798,9 +877,12 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
 - (void)codex_viewDidAppear:(BOOL)animated {
     [self codex_viewDidAppear:animated]; // calls original
     NSString *cn = NSStringFromClass([self class]);
-    if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]) {
-        if (gPlayerVC != self) gDetectedCid = nil;
-        gPlayerVC = self;
+    gSeenAnyVC = cn;
+    CodexTrackVC(cn);
+    // 宽匹配：类名含 Player 的页面都记下来（真实类名可能不是 VideoPlayerViewController）
+    if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]
+        || ([cn containsString:@"Player"] && ([cn containsString:@"Controller"] || [cn containsString:@"ViewController"]))) {
+        CodexDetectOnPlayer(self);
     }
     CodexEnsureOverlay();
 }
@@ -894,15 +976,16 @@ static void CodexEnsureOverlayInner(void) {
     }
     UIApplication *app = UIApplication.sharedApplication;
     if (!app) { CodexDiag(@"app=nil"); return; }
-    // 找一个可见的普通窗口（用来取 windowScene）
+    // 找一个可见窗口（取窗口层级最高的那个：播放页可能会自己建一个更高层级的窗口，用它的 windowScene 才能盖住它）
     UIWindow *host = nil;
+    CGFloat topLevel = UIWindowLevelNormal;
     NSMutableString *wsdesc = [NSMutableString string];
     for (UIWindow *w in app.windows) {
         [wsdesc appendFormat:@"[lvl=%.0f hid=%d alpha=%.2f %@]", w.windowLevel, (int)w.hidden, w.alpha, NSStringFromClass(w.class)];
         if (w == gOverlayWindow) continue;
         if (w.hidden || w.alpha < 0.01) continue;
-        if (w.windowLevel >= UIWindowLevelAlert) continue;
-        if (w.bounds.size.width > 0 && w.bounds.size.height > 0) { if (!host) host = w; }
+        if (!(w.bounds.size.width > 0 && w.bounds.size.height > 0)) continue;
+        if (!host || w.windowLevel > topLevel) { host = w; topLevel = w.windowLevel; }
     }
     if (!host) { CodexDiag([NSString stringWithFormat:@"nohost win=%@", wsdesc]); return; }
 
@@ -914,6 +997,9 @@ static void CodexEnsureOverlayInner(void) {
         ov.rootViewController = [CodexOverlayVC new];
         gOverlayWindow = ov;                       // 强引用持有
     }
+    // 永远压在当前最高窗口之上（播放器窗口层级别比 Alert-1 高时，之前球会被盖住）
+    CGFloat wantLevel = MAX(UIWindowLevelAlert - 1, topLevel + 1);
+    if (ov.windowLevel != wantLevel) ov.windowLevel = wantLevel;
     if (@available(iOS 13.0, *)) {
         if (host.windowScene && ov.windowScene != host.windowScene) ov.windowScene = host.windowScene;
     }
@@ -924,6 +1010,12 @@ static void CodexEnsureOverlayInner(void) {
     NSString *where = @"overlay";
     if (@available(iOS 13.0, *)) {
         if (ov.windowScene == nil) { container = host; where = @"hostwin"; }
+    }
+    // 容器变了（overlay <-> hostwin）就把球搬过去
+    UIButton *oldFab = (UIButton *)[container viewWithTag:0x115FAB];
+    if (!oldFab && gOverlayWindow) {
+        UIButton *mf = (UIButton *)[gOverlayWindow viewWithTag:0x115FAB];
+        if (mf && mf.superview != container) { [container addSubview:mf]; oldFab = mf; }
     }
 
     UIButton *fab = (UIButton *)[container viewWithTag:0x115FAB];
@@ -951,6 +1043,7 @@ static void CodexEnsureOverlayInner(void) {
     if (f.origin.x <= 0 || f.origin.x > sw) f.origin.x = sw - 58 - 6;
     if (f.origin.y <= 0 || f.origin.y > sh - 60) f.origin.y = 140;
     fab.frame = f;
+    [container bringSubviewToFront:fab];
     gCodexOk = YES;
     CodexDiag([NSString stringWithFormat:@"ok where=%@ ovHidden=%d lvl=%.0f scene=%d fab=%@ win=%@", where, (int)ov.hidden, ov.windowLevel, (int)(ov.windowScene != nil), NSStringFromCGRect(fab.frame), wsdesc]);
 }
@@ -999,6 +1092,9 @@ __attribute__((constructor)) static void Codex115Init(void) {
             });
         }
         [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            CodexEnsureOverlay();
+        }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             CodexEnsureOverlay();
         }];
         } @catch (NSException *e) {
