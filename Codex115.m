@@ -15,6 +15,9 @@ static __weak UIViewController *gPlayerVC = nil;
 static __weak UIWindow *gFabWindow = nil;
 static void CodexDiag(NSString *line);
 static void CodexEnsureOverlay(void);
+static void CodexSubSaveLog(NSString *s);
+static void CodexDumpSubtitleClasses(void);
+static UIWindow *gOverlayWindow;   // v14：供前置声明使用
 
 #pragma mark - helpers
 
@@ -273,6 +276,8 @@ static NSArray *CodexPlayerObjects(void) {
     if (ps) {
         [arr addObject:ps];
         @try { id mi = [ps valueForKey:@"movieItem"]; if (mi) [arr addObject:mi]; } @catch (NSException *e) {}
+        id ss = CodexObjIvar(ps, @"subtitleService");   // v14：115 自带字幕服务对象，查它怎么挂字幕
+        if (ss) [arr addObject:ss];
     }
     id fl = nil;
     @try { fl = [vc valueForKey:@"fileListBusiness"]; } @catch (NSException *e) {}
@@ -398,6 +403,7 @@ static void CodexDetectOnPlayer(UIViewController *vc) {
         [gPlayerDump appendFormat:@"cid=%@ why=%@\n", c ?: @"(nil)", why];
         NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_player_dump.txt"];
         [gPlayerDump writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        CodexDumpSubtitleClasses();   // v14：字幕相关类的完整方法清单落盘
     } @catch (NSException *e) {
         CodexDiag([NSString stringWithFormat:@"EXC detect: %@ %@", e.name, e.reason]);
     }
@@ -708,7 +714,11 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
         NSString *d1 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_class_shape.txt"] encoding:NSUTF8StringEncoding error:nil];
         if (d1.length) [s appendFormat:@"[shape]\n%@\n", CodexAbbrev(d1, 1200)];
         NSString *d2 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_vcs.txt"] encoding:NSUTF8StringEncoding error:nil];
-        if (d2.length) [s appendFormat:@"[vcs]\n%@\n", CodexAbbrev(d2, 700)];
+        if (d2.length) [s appendFormat:@"[vcs]\n%@\n", CodexAbbrev(d2, 400)];
+        NSString *d3 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_subsave.txt"] encoding:NSUTF8StringEncoding error:nil];
+        if (d3.length) [s appendFormat:@"[subsave]\n%@\n", CodexAbbrev(d3, 700)];
+        NSString *d4 = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_subtitle_shape.txt"] encoding:NSUTF8StringEncoding error:nil];
+        if (d4.length) [s appendFormat:@"[subshape]\n%@\n", CodexAbbrev(d4, 3000)];
     } @catch (NSException *e) {}
     __block int pending = 2;
     void (^finish)(void) = ^{
@@ -792,6 +802,14 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     self.status.text = cid ? [NSString stringWithFormat:@"当前网盘目录 cid=%@；字幕会存回该目录", cid]
                            : @"未识别当前网盘目录（可点右上角「网盘目录」手动填，或看「诊断」）";
 }
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (self.navigationController.viewControllers.firstObject == self && !self.navigationItem.leftBarButtonItem) {
+        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStyleDone target:self action:@selector(onCloseSelf)];
+    }
+}
+- (void)onCloseSelf { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -975,6 +993,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     }
     // 用 115 云下载(add_task_urls) 带 wp_path_id 直接落盘到当前目录
     NSString *body = [NSString stringWithFormat:@"wp_path_id=%@&url[0]=%@", CodexEnc(cid), CodexEnc(subURL)];
+    CodexSubSaveLog([NSString stringWithFormat:@"[%s] POST add_task_urls cid=%@\nurl=%@\n", __TIME__, cid, subURL]);
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kAddUrls]];
     req.HTTPMethod = @"POST";
     req.timeoutInterval = 30;
@@ -990,6 +1009,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
         NSInteger code = [response isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)response statusCode] : -1;
         NSArray<NSNumber *> *r = CodexParseAddResponse(resp);
         BOOL ok = (r[0].integerValue > 0);
+        CodexSubSaveLog([NSString stringWithFormat:@"resp HTTP %ld err=%@\n%@\n", (long)code, error ? error.localizedDescription : @"-", CodexAbbrev(resp, 400)]);
         dispatch_async(dispatch_get_main_queue(), ^{
             NSString *tail = CodexAbbrev(resp, 160);
             if (error) tail = error.localizedDescription ?: tail;
@@ -1047,6 +1067,106 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     [self.navigationController pushViewController:vc animated:YES];
 }
 @end
+
+#pragma mark - v14: native subtitle page entry + subtitle runtime dump
+
+static __weak UIViewController *gSubHostVC = nil;
+
+@interface CodexSubLauncher : NSObject
++ (instancetype)shared;
+- (void)tapOnlineSub:(UIButton *)b;
+@end
+@implementation CodexSubLauncher
++ (instancetype)shared { static CodexSubLauncher *s = nil; if (!s) s = [CodexSubLauncher new]; return s; }
+- (void)tapOnlineSub:(UIButton *)b {
+    UIViewController *host = gSubHostVC;
+    if (!host || host.view.window == nil) {
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            if (w == gOverlayWindow) continue;
+            if (w.rootViewController) { host = w.rootViewController; break; }
+        }
+    }
+    if (!host) return;
+    while (host.presentedViewController) host = host.presentedViewController;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[CodexSubVC new]];
+    nav.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    [host presentViewController:nav animated:YES completion:nil];
+}
+@end
+
+// 在 115 原生「字幕设置」页（PersonalCloud.VideoSubtileViewController）顶上补一个「在线搜索字幕」按钮（原生只带 手机文件/115文件 两种来源，缺在线搜索）
+static void CodexInjectSubtitleEntry(UIViewController *vc) {
+    @try {
+        UIView *v = vc.view;
+        if (!v) return;
+        gSubHostVC = vc;
+        if ([v viewWithTag:0x1155B]) return;
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.tag = 0x1155B;
+        [btn setTitle:@"在线搜索字幕" forState:UIControlStateNormal];
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        [btn setTitleColor:[UIColor colorWithRed:0.35 green:0.7 blue:1.0 alpha:1] forState:UIControlStateNormal];
+        btn.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.92];
+        btn.layer.cornerRadius = 15;
+        btn.layer.borderWidth = 1;
+        btn.layer.borderColor = [UIColor colorWithRed:0.2 green:0.55 blue:0.95 alpha:1].CGColor;
+        CGFloat top = 44;
+        if (@available(iOS 11.0, *)) { if (v.safeAreaInsets.top > 20) top = v.safeAreaInsets.top; }
+        btn.frame = CGRectMake(14, top + 8, 120, 32);
+        btn.autoresizingMask = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
+        [btn addTarget:[CodexSubLauncher shared] action:@selector(tapOnlineSub:) forControlEvents:UIControlEventTouchUpInside];
+        [v addSubview:btn];
+        [v bringSubviewToFront:btn];
+    } @catch (NSException *e) {}
+}
+
+static void CodexDumpSubtitleClasses(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    @try {
+        NSMutableString *s = [NSMutableString string];
+        int total = objc_getClassList(NULL, 0);
+        if (total <= 0) return;
+        Class *all = (Class *)malloc(sizeof(Class) * (size_t)total);
+        if (!all) return;
+        total = objc_getClassList(all, total);
+        for (int i = 0; i < total; i++) {
+            const char *nm = class_getName(all[i]);
+            if (!nm) continue;
+            if (!(strstr(nm, "Subtitle") || strstr(nm, "Subtile"))) continue;
+            NSString *cn = [NSString stringWithUTF8String:nm];
+            [s appendFormat:@"=== %@\n", cn];
+            unsigned n = 0;
+            Method *ms = class_copyMethodList(all[i], &n);
+            for (unsigned j = 0, cnt = 0; j < n && cnt < 60; j++, cnt++) [s appendFormat:@"%@ ", NSStringFromSelector(method_getName(ms[j]))];
+            if (ms) free(ms);
+            [s appendString:@"\n--ivars: "];
+            unsigned vn = 0;
+            Ivar *ivs = class_copyIvarList(all[i], &vn);
+            for (unsigned j = 0; j < vn && j < 40; j++) { const char *v = ivar_getName(ivs[j]); if (v) [s appendFormat:@"%s ", v]; }
+            if (ivs) free(ivs);
+            [s appendString:@"\n"];
+        }
+        free(all);
+        NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_subtitle_shape.txt"];
+        [s writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } @catch (NSException *e) {}
+}
+
+static void CodexSubSaveLog(NSString *s) {
+    @try {
+        NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_subsave.txt"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:p]) {
+            [s writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } else {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
+            [fh seekToEndOfFile];
+            [fh writeData:[s dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+        }
+    } @catch (NSException *e) {}
+}
 
 #pragma mark - Entry / hooks
 
@@ -1112,6 +1232,10 @@ static void CodexTrackVC(NSString *cn) {
         if ([cn containsString:@"VideoPlayerViewController"] || [cn containsString:@"VideoPlayingViewController"]
             || ([cn containsString:@"Player"] && ([cn containsString:@"Controller"] || [cn containsString:@"ViewController"]))) {
             CodexDetectOnPlayer(self);
+        }
+        // v14：115 原生「字幕设置」页顶上补「在线搜索字幕」入口
+        if ([cn containsString:@"VideoSubtileViewController"] || [cn containsString:@"VideoSubtitleViewController"]) {
+            CodexInjectSubtitleEntry(self);
         }
         CodexEnsureOverlay();
     } @catch (NSException *e) {
