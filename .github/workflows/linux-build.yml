@@ -1,0 +1,61 @@
+name: build-ios-tweak-linux
+
+on:
+  push:
+    paths:
+      - 'Codex115.m'
+      - '.github/workflows/linux-build.yml'
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang + lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm zip
+
+      - name: Fetch iPhoneOS SDK (theos/sdks iPhoneOS15.6)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdkrepo
+          cd sdkrepo
+          git sparse-checkout set iPhoneOS15.6.sdk
+          cd ..
+          mv sdkrepo/iPhoneOS15.6.sdk sdk
+          ls sdk
+          ls sdk/System/Library/Frameworks | head -20
+          du -sh sdk
+
+      - name: Compile + link Codex115.dylib (arm64 iOS)
+        run: |
+          set -euo pipefail
+          SDK=$PWD/sdk
+          which clang; clang --version
+          which ld64.lld || ls /usr/bin | grep -i lld
+          clang -target arm64-apple-ios12.0 -isysroot "$SDK" -F "$SDK/System/Library/Frameworks" -I "$SDK/usr/include" -fobjc-arc -O2 -w -c Codex115.m -o Codex115.o
+          echo "--- compiled obj ---"
+          ls -l Codex115.o
+          ld64.lld -dylib -arch arm64 -platform_version ios 12.0 15.6 \
+            -install_name @executable_path/Codex115.dylib \
+            -undefined dynamic_lookup \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
+            -o Codex115.dylib Codex115.o || \
+          ld64.lld -dylib -arch arm64 -platform_version ios 12.0 15.6 \
+            -install_name @executable_path/Codex115.dylib \
+            -undefined dynamic_lookup \
+            -o Codex115.dylib Codex115.o
+          ls -l Codex115.dylib
+          llvm-objdump --macho --private-headers Codex115.dylib | head -80 || true
+          shasum -a 256 Codex115.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Codex115-dylib-linux
+          path: Codex115.dylib
+          retention-days: 7
