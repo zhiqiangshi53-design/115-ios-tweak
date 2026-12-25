@@ -156,6 +156,112 @@ static NSString *CodexFindCidInIvars(id obj, NSMutableString *why) {
     return nil;
 }
 
+// ---- v12: 播放器对象里 folderID 是 nil 时，沿页面树/目录模型再找 ----
+static BOOL CodexHintName(NSString *nm) {
+    NSString *l = nm.lowercaseString;
+    if ([l containsString:@"share"]) return NO;
+    if ([l containsString:@"folder"]) return YES;
+    if ([l containsString:@"cid"]) return YES;
+    if ([l containsString:@"catalog"]) return YES;
+    if ([l containsString:@"dirid"] || [l containsString:@"dir_id"]) return YES;
+    if ([l isEqualToString:@"_parentid"] || [l isEqualToString:@"parentid"] || [l isEqualToString:@"_parent_id"]) return YES;
+    return NO;
+}
+
+static NSString *CodexScanIvarsHint(id obj, NSMutableSet *seen, NSMutableString *why, NSMutableString *tr, int depth) {
+    if (!obj || depth > 2) return nil;
+    NSValue *key = [NSValue valueWithPointer:(__bridge void *)obj];
+    if ([seen containsObject:key]) return nil;
+    [seen addObject:key];
+    if (depth == 0) {
+        NSString *exact = CodexFindCidInIvars(obj, why);
+        if (exact) return exact;
+    }
+    Class c = [obj class];
+    NSMutableArray *childObjs = [NSMutableArray array];
+    while (c && c != NSObject.class) {
+        NSString *cn = NSStringFromClass(c);
+        if ([cn hasPrefix:@"UI"] || [cn hasPrefix:@"NS"] || [cn hasPrefix:@"_UI"] || [cn hasPrefix:@"CA"] || [cn hasPrefix:@"MK"] || [cn hasPrefix:@"Swift"]) break;
+        unsigned n = 0;
+        Ivar *ivs = class_copyIvarList(c, &n);
+        NSString *hit = nil;
+        for (unsigned i = 0; i < n && !hit; i++) {
+            const char *nm = ivar_getName(ivs[i]);
+            if (!nm) continue;
+            NSString *s = [NSString stringWithUTF8String:nm];
+            if ([s hasPrefix:@"$__lazy"]) continue;
+            const char *tp = ivar_getTypeEncoding(ivs[i]);
+            BOOL isObj = (tp && tp[0] == '@');
+            @try {
+                if (CodexHintName(s)) {
+                    NSString *v = CodexIvarValue(obj, ivs[i]);
+                    if (tr && tr.length < 4000) [tr appendFormat:@"hint %@.%@=%@\n", NSStringFromClass([obj class]), s, CodexAbbrev(v ?: @"(nil)", 60)];
+                    NSString *d = CodexDigits(v);
+                    if (d) { if (why) [why appendFormat:@" %@.%@=%@", NSStringFromClass([obj class]), s, d]; hit = d; break; }
+                } else if (isObj && depth < 2) {
+                    id child = object_getIvar(obj, ivs[i]);
+                    if (child) {
+                        NSString *ccn = NSStringFromClass([child class]);
+                        if ([ccn containsString:@"Folder"] || [ccn containsString:@"FileList"] || [ccn containsString:@"Business"] || [ccn containsString:@"Model"] || [ccn containsString:@"Data"] || [ccn containsString:@"Catalog"]) [childObjs addObject:child];
+                    }
+                }
+            } @catch (NSException *e) {}
+        }
+        if (ivs) free(ivs);
+        if (hit) return hit;
+        c = class_getSuperclass(c);
+    }
+    for (id ch in childObjs) {
+        NSString *d = CodexScanIvarsHint(ch, seen, why, tr, depth + 1);
+        if (d) return d;
+    }
+    return nil;
+}
+
+static NSString *CodexScanVCTree(UIViewController *vc, NSMutableSet *seen, NSMutableString *why, NSMutableString *tr, int depth) {
+    if (!vc || depth > 12) return nil;
+    NSValue *key = [NSValue valueWithPointer:(__bridge void *)vc];
+    if ([seen containsObject:key]) return nil;
+    [seen addObject:key];
+    NSString *cn = NSStringFromClass([vc class]);
+    if (tr && tr.length < 4000) [tr appendFormat:@"vcTree %@\n", cn];
+    NSString *d = CodexScanIvarsHint(vc, seen, why, tr, 0);
+    if (d) { if (why) [why appendFormat:@" @%@", cn]; return d; }
+    if ([vc isKindOfClass:UITabBarController.class]) {
+        d = CodexScanVCTree(((UITabBarController *)vc).selectedViewController, seen, why, tr, depth + 1);
+        if (d) return d;
+    }
+    if ([vc isKindOfClass:UINavigationController.class]) {
+        for (UIViewController *c in ((UINavigationController *)vc).viewControllers) {
+            d = CodexScanVCTree(c, seen, why, tr, depth + 1);
+            if (d) return d;
+        }
+    }
+    for (UIViewController *c in vc.childViewControllers) {
+        d = CodexScanVCTree(c, seen, why, tr, depth + 1);
+        if (d) return d;
+    }
+    if (vc.presentedViewController) {
+        d = CodexScanVCTree(vc.presentedViewController, seen, why, tr, depth + 1);
+        if (d) return d;
+    }
+    return nil;
+}
+
+static NSString *CodexScanWindowsForCid(NSMutableString *why, NSMutableString *tr) {
+    @try {
+        NSMutableSet *seen = [NSMutableSet set];
+        for (UIWindow *w in UIApplication.sharedApplication.windows) {
+            NSString *wcn = NSStringFromClass(w.class);
+            if ([wcn containsString:@"Keyboard"] || [wcn containsString:@"TextEffects"] || [wcn containsString:@"Input"]) continue;
+            if (!w.rootViewController) continue;
+            NSString *d = CodexScanVCTree(w.rootViewController, seen, why, tr, 0);
+            if (d) return d;
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
 static NSArray *CodexPlayerObjects(void) {
     NSMutableArray *arr = [NSMutableArray array];
     UIViewController *vc = gPlayerVC;
@@ -179,6 +285,10 @@ static NSArray *CodexPlayerObjects(void) {
             if (m && ![arr containsObject:m]) [arr addObject:m];
         }
     }
+    // v12：打开播放器的上一页（网盘文件列表页）很可能才持有当前目录 id
+    id fvc = CodexObjIvar(vc, @"fromVC");
+    if (!fvc) { @try { fvc = [vc valueForKey:@"fromVC"]; } @catch (NSException *e) {} }
+    if (fvc && [fvc isKindOfClass:UIViewController.class] && ![arr containsObject:fvc]) [arr addObject:fvc];
     return arr;
 }
 
@@ -235,13 +345,20 @@ static NSString *gSeenAnyVC = nil;
 static NSMutableString *gPlayerDump = nil;
 
 static NSString *CodexCurrentCid(NSMutableString *why) {
-    NSString *manual = [[NSUserDefaults standardUserDefaults] stringForKey:@"codex_manual_cid"];
+    NSString *manualRaw = [[NSUserDefaults standardUserDefaults] stringForKey:@"codex_manual_cid"];
+    NSString *manual = CodexDigits(manualRaw);
+    if (manualRaw.length && !manual) { // 存进去的不是纯数字（比如误粘了文件路径）→ 自动清掉，别当 cid 用
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"codex_manual_cid"];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+    }
     if (manual.length) { if (why) [why appendString:@" manual"]; return manual; }
     if (gDetectedCid.length) { if (why && gCidWhy.length) [why appendString:gCidWhy]; return gDetectedCid; }
     for (id o in CodexPlayerObjects()) {
         NSString *d = CodexFindCidIn(o, why);
         if (d) { gDetectedCid = d; return d; }
     }
+    NSString *d2 = CodexScanWindowsForCid(why, nil);
+    if (d2) { gDetectedCid = d2; return d2; }
     return nil;
 }
 
@@ -261,6 +378,8 @@ static void CodexDetectOnPlayer(UIViewController *vc) {
             c = CodexFindCidIn(o, why);
             if (c) break;
         }
+        NSMutableString *treeTr = [NSMutableString string];
+        if (!c) c = CodexScanWindowsForCid(why, treeTr);   // v12：播放器对象里没有就扫页面栈
         if (c) gDetectedCid = c;
         gCidWhy = [why copy] ?: @"";
         gPlayerDump = [NSMutableString string];
@@ -268,6 +387,7 @@ static void CodexDetectOnPlayer(UIViewController *vc) {
         for (id o in objs) {
             CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], gPlayerDump);
         }
+        if (treeTr.length) [gPlayerDump appendFormat:@"--scan--\n%@", treeTr];
         [gPlayerDump appendFormat:@"cid=%@ why=%@\n", c ?: @"(nil)", why];
         NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/codex_player_dump.txt"];
         [gPlayerDump writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -280,7 +400,7 @@ static NSString *CodexPlayerDiag(void) {
     NSMutableString *s = [NSMutableString string];
     [s appendFormat:@"gPlayerVC=%@ seenPlayer=%@ lastVC=%@\n", gPlayerVC ? NSStringFromClass([gPlayerVC class]) : @"nil", gSeenPlayerClass ?: @"(未匹配播放页)", gSeenAnyVC ?: @"?"];
     if (gPlayerDump.length) {
-        NSString *d = gPlayerDump.length > 3500 ? [gPlayerDump substringToIndex:3500] : gPlayerDump;
+        NSString *d = gPlayerDump.length > 4600 ? [gPlayerDump substringToIndex:4600] : gPlayerDump;
         [s appendFormat:@"dump:\n%@\n", d];
     } else {
         for (id o in CodexPlayerObjects()) CodexDumpObj(o, [NSString stringWithFormat:@"obj.%@", NSStringFromClass([o class])], s);
@@ -676,7 +796,7 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
 }
 
 - (void)onSetCid {
-    NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:@"codex_manual_cid"] ?: @"";
+    NSString *cur = CodexDigits([[NSUserDefaults standardUserDefaults] stringForKey:@"codex_manual_cid"]) ?: @"";
     NSMutableString *why = [NSMutableString string];
     NSString *autoCid = CodexCurrentCid(why);
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"网盘目录 cid" message:[NSString stringWithFormat:@"自动识别：%@\n留空=自动；填了则固定存到该 cid 的目录。", autoCid ?: @"未识别"] preferredStyle:UIAlertControllerStyleAlert];
@@ -688,7 +808,12 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
     [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *t = ac.textFields.firstObject.text ?: @"";
         t = [t stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        // 只接受纯数字 cid；粘进路径/文字一律当没填（留空=自动）
+        NSMutableString *dig = [NSMutableString string];
+        for (NSUInteger i = 0; i < t.length; i++) { unichar ch = [t characterAtIndex:i]; if (ch >= '0' && ch <= '9') [dig appendFormat:@"%C", ch]; }
+        t = dig.length >= 5 ? dig : @"";
         [[NSUserDefaults standardUserDefaults] setObject:t forKey:@"codex_manual_cid"];
+        [[NSUserDefaults standardUserDefaults] synchronize];
         gDetectedCid = nil;
         [self refreshCidStatus];
     }]];
@@ -821,12 +946,14 @@ static NSArray<NSNumber *> *CodexParseAddResponse(NSString *resp) {
             NSFileManager *fm = NSFileManager.defaultManager;
             NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/CodexSubtitles"];
             [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-            NSString *fn = [CodexSafeFileName(name) stringByAppendingPathExtension:ext];
+            // 迅雷返回的 name 常已带后缀（如 AKA-024.srt），再拼 .ext 会变成 AKA-024.srt.srt
+            NSString *baseFn = CodexSafeFileName(name);
+            NSString *suffix = [@"." stringByAppendingString:ext].lowercaseString;
+            NSString *fn = [baseFn.lowercaseString hasSuffix:suffix] ? baseFn : [baseFn stringByAppendingPathExtension:ext];
             NSString *path = [dir stringByAppendingPathComponent:fn];
             NSError *we = nil;
             BOOL ok = [data writeToFile:path options:NSDataWritingAtomic error:&we];
             if (!ok) { ws.status.text = [NSString stringWithFormat:@"保存失败：%@", we.localizedDescription]; return; }
-            UIPasteboard.generalPasteboard.string = path;
             ws.status.text = [NSString stringWithFormat:@"已下载 %lu 字节 → 本机 Documents/CodexSubtitles/%@，正在存回网盘当前目录…", (unsigned long)data.length, fn];
             [ws saveSubtitleToCloud:urlStr fileName:fn];
         });
